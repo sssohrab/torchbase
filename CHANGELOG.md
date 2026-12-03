@@ -6,6 +6,7 @@
 - Add checkpointed PyTorch learning-rate schedulers with per-update or per-epoch stepping, explicit validation monitoring,
   and TensorBoard learning rates for each optimizer parameter group.
 - Add sample-weighted gradient accumulation, including partial end-of-epoch updates and checkpoint recovery inside a window.
+- Add opt-in numerical checks, autograd anomaly detection, strict determinism, and isolated smoke and fixed-batch runs.
 
 ## 0.2.0 - 2026-09-14
 
