@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add optional global L2 gradient-norm clipping before optimizer updates and log the pre-clipping norm to TensorBoard.
+
 ## 0.2.0 - 2026-09-14
 
 - Demonstrate testing the experimental setup with a user-facing `unittest` suite

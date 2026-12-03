@@ -113,6 +113,24 @@ class SelectionSession(ResumeSession):
         self.value_logger_valid_dict[name].average_of_epoch["loss"] = losses[name][self.progress_train.epoch - 1]
 
 
+class ClippingSession(ResumeSession):
+    def init_network(self):
+        layer = torch.nn.Linear(1, 1)
+        torch.nn.init.zeros_(layer.weight)
+        torch.nn.init.zeros_(layer.bias)
+        return torch.nn.Sequential(layer)
+
+    def init_optimizer(self):
+        layer = self.network[0]
+        return torch.optim.SGD([{"params": [layer.weight]}, {"params": [layer.bias]}], lr=1.0)
+
+    def forward_pass(self, mini_batch):
+        return {"output": self.network(mini_batch["inputs"])}
+
+    def loss_function(self, *, output):
+        return 4 * output.mean()
+
+
 class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
     def setUp(self):
         self.addCleanup(RandomnessGeneratorStates().apply)
@@ -127,10 +145,10 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
         random.seed(42)
 
     def make_session(self, *, epochs=3, source=None, fresh=True, tag="run", session_class=ResumeSession,
-                     interval=100, workers=0, data=None, batch_size=3):
+                     interval=100, workers=0, data=None, batch_size=3, max_grad_norm=None):
         config = ResumeSession.get_config(epochs)
         config["session"].update(checkpoint_interval=interval, dataloader_num_workers=workers,
-                                  mini_batch_size=batch_size)
+                                  mini_batch_size=batch_size, max_grad_norm=max_grad_norm)
         config["data"] = data or {}
         session = session_class(
             config=config, runs_parent_dir=self.storage.name,
@@ -155,7 +173,8 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
         return self.make_session(epochs=epochs, source=Path(session.run_dir).name, fresh=False,
                                  session_class=type(session), interval=session.config_session.checkpoint_interval,
                                  workers=session.config_session.dataloader_num_workers, data=session.config_data,
-                                 batch_size=session.config_session.mini_batch_size)
+                                 batch_size=session.config_session.mini_batch_size,
+                                 max_grad_norm=session.config_session.max_grad_norm)
 
     def assert_nested_equal(self, actual, expected):
         if isinstance(expected, torch.Tensor):
@@ -357,7 +376,7 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
 
     def exercise_mid_epoch_recovery(self, *, phase="training", workers=0, epoch=0,
                                     fail_at=5, interval=2, after_save=False, session_class=ResumeSession,
-                                    interrupt_again=False):
+                                    interrupt_again=False, max_grad_norm=None):
         data = {"size": 17, "valid_size": 17, "demo_size": 17}
         if workers:
             data["worker_phase"] = phase
@@ -365,13 +384,13 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
         self.seed()
         epochs = 2 if workers else 3
         expected = self.make_session(tag="expected-" + tag, data=data, workers=workers, interval=interval,
-                                     epochs=epochs, session_class=session_class)
+                                     epochs=epochs, session_class=session_class, max_grad_norm=max_grad_norm)
         expected.train()
         expected_rng = RandomnessGeneratorStates().to_dict()
 
         self.seed()
         original = self.make_session(tag="interrupted-" + tag, data=data, workers=workers, interval=interval,
-                                     epochs=epochs, session_class=session_class)
+                                     epochs=epochs, session_class=session_class, max_grad_norm=max_grad_norm)
         progress = original.progress_train if phase == "training" else original.progress_valid_dict[phase]
         active_phase = "training" if phase == "training" else "validation"
         active_index = 0 if phase in ("training", "valid") else 1
@@ -430,6 +449,42 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
         for phase in ("training", "valid", "demo"):
             with self.subTest(phase=phase):
                 self.exercise_mid_epoch_recovery(phase=phase)
+
+    def test_mid_epoch_training_with_gradient_clipping_resumes_exactly(self):
+        self.exercise_mid_epoch_recovery(max_grad_norm=0.25)
+
+    def test_gradient_clipping_controls_the_parameter_update_and_logs_the_raw_norm(self):
+        # The weight and bias gradients are 3 and 4, so the global norm is 5 across both groups.
+        batch = {"inputs": torch.tensor([[0.75]])}
+        for limit, expected in ((None, (-3.0, -4.0)), (6, (-3.0, -4.0)), (2.5, (-1.5, -2.0))):
+            with self.subTest(limit=limit):
+                session = self.make_session(session_class=ClippingSession, tag="clipping-{}".format(limit),
+                                            max_grad_norm=limit)
+                with patch.object(session.writer, "add_scalar") as write:
+                    session.do_one_training_iteration(batch)
+                layer = session.network[0]
+                torch.testing.assert_close(layer.weight, torch.tensor([[expected[0]]]))
+                torch.testing.assert_close(layer.bias, torch.tensor([expected[1]]))
+                norm_events = [(float(call.args[1]), call.args[2]) for call in write.call_args_list
+                               if call.args[0] == "training/optimizer/grad_norm"]
+                self.assertEqual(norm_events, [] if limit is None else [(5.0, 1)])
+
+    def test_gradient_clipping_rejects_nonfinite_gradients_before_updating(self):
+        batch = {"inputs": torch.tensor([[0.75]])}
+        for value in (float("nan"), float("inf")):
+            with self.subTest(value=value):
+                session = self.make_session(session_class=ClippingSession, tag="nonfinite-{}".format(value),
+                                            max_grad_norm=1.0)
+                weight = session.network[0].weight
+                with weight.register_hook(lambda grad: torch.full_like(grad, value)), \
+                        patch.object(session.optimizer, "step", wraps=session.optimizer.step) as step, \
+                        patch.object(session.writer, "add_scalar") as write:
+                    with self.assertRaisesRegex(RuntimeError, "non-finite"):
+                        session.do_one_training_iteration(batch)
+                step.assert_not_called()
+                write.assert_not_called()
+                self.assertEqual(session.progress_train.iter_total, 0)
+                torch.testing.assert_close(weight, torch.zeros_like(weight))
 
     def test_later_epoch_resumes_without_resetting_epoch_averages(self):
         self.exercise_mid_epoch_recovery(epoch=1)

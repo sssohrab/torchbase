@@ -549,9 +549,16 @@ class TrainingBaseSession(ABC):
 
         self.optimizer.zero_grad()
         loss.backward()
-        # TODO: torch.nn.utils.clip_grad_norm_(self.network.parameters(), max_norm=1.0)
+        grad_norm = None
+        if self.config_session.max_grad_norm is not None:
+            parameters = dict.fromkeys(
+                parameter for group in self.optimizer.param_groups for parameter in group["params"])
+            grad_norm = torch.nn.utils.clip_grad_norm_(parameters, self.config_session.max_grad_norm,
+                                                      error_if_nonfinite=True)
         self.optimizer.step()
         self.progress_train.increment_iter(self.infer_mini_batch_size(mini_batch))
+        if grad_norm is not None:
+            self.writer.add_scalar("training/optimizer/grad_norm", grad_norm, self.progress_train.iter_total)
         # `outs_dict` is supposed to have all key-value pairs required by functionals in metrics.
         self.value_logger_train.update(self.loggable_train(**{"loss_tensor": loss}, **outs_dict),
                                        metric_inputs=outs_dict)

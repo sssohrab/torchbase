@@ -78,6 +78,7 @@ class TrainingConfigSessionDictUnitTest(unittest.TestCase):
         self.assertEqual(config.dataloader_num_workers, 0)
         self.assertEqual(config.checkpoint_interval, 100)
         self.assertIsNone(config.loss_function_params)
+        self.assertIsNone(config.max_grad_norm)
 
     def test_nested_parameters_and_export_are_independent(self):
         self.base["loss_function_params"] = {"weights": [1.0, 2.0], "options": {"reduction": "mean"}}
@@ -97,6 +98,7 @@ class TrainingConfigSessionDictUnitTest(unittest.TestCase):
     def test_json_round_trip_includes_every_field(self):
         config = TrainingConfigSessionDict({**self.base, "weight_decay": 0.1, "dataloader_num_workers": 2,
                                            "checkpoint_interval": 7,
+                                           "max_grad_norm": 0.5,
                                            "loss_function_params": {"weights": [1.0, 2.0], "option": None}})
         saved = json.loads(json.dumps(config.to_dict()))
         self.assertEqual(TrainingConfigSessionDict(saved).to_dict(), config.to_dict())
@@ -127,6 +129,7 @@ class TrainingConfigSessionDictUnitTest(unittest.TestCase):
             "dataloader_num_workers": [None, -1, 1.5, True],
             "checkpoint_interval": [None, 0, -1, 1.5, True],
             "loss_function_params": [1, [], "mean"],
+            "max_grad_norm": [0, -0.5, True, "1", float("nan"), float("inf"), 10**400],
         }
         for key, values in invalid_values.items():
             for value in values:
