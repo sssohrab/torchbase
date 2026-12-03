@@ -260,6 +260,11 @@ For a custom whole-epoch metric, override `BaseMetricsClass.get_epoch_metric(nam
 with keyword-only `update`, `compute`, `reset`, `state_dict` and `load_state_dict` methods. Its state is checkpointed
 and resets at the start of its dataset's next epoch, not when resuming inside an epoch.
 
+Set `config["session"]["max_grad_norm"] = 1.0` to clip dense gradients by their global L2 norm immediately before each
+optimizer step. The limit must be a positive finite number and defaults to `None` (disabled). With clipping enabled,
+TensorBoard shows the pre-clipping norm under `training/optimizer/grad_norm`, and a non-finite norm raises a
+`RuntimeError` before the optimizer step. Use the same limit when resuming the run.
+
 For various reasons, you may sometimes want to suspend the training process before it is finalized. `torchbase` provides
 you with the possibility to take over from the latest saved iteration of a past experiment, whether it was training
 or validating:

@@ -1,6 +1,7 @@
 from dataclasses import dataclass, fields, field, asdict, MISSING
 from copy import deepcopy
 import math
+from sys import float_info
 from typing import Dict, Tuple
 
 import torch
@@ -105,6 +106,7 @@ class TrainingConfigSessionDict:
     dataloader_num_workers: int = 0
     checkpoint_interval: int = 100
     loss_function_params: None | dict = None
+    max_grad_norm: int | float | None = None
 
     def __init__(self, config: dict):
         if not isinstance(config, dict):
@@ -132,6 +134,7 @@ class TrainingConfigSessionDict:
         return not self._invalid_fields()
 
     def _invalid_fields(self) -> list[str]:
+        max_grad_norm = self.max_grad_norm
         checks = {
             "device_name": isinstance(self.device_name, str) and bool(self.device_name),
             "num_epochs": type(self.num_epochs) is int and self.num_epochs > 0,
@@ -143,6 +146,8 @@ class TrainingConfigSessionDict:
             "dataloader_num_workers": type(self.dataloader_num_workers) is int and self.dataloader_num_workers >= 0,
             "checkpoint_interval": type(self.checkpoint_interval) is int and self.checkpoint_interval > 0,
             "loss_function_params": self.loss_function_params is None or isinstance(self.loss_function_params, dict),
+            "max_grad_norm": max_grad_norm is None or (
+                type(max_grad_norm) in (int, float) and 0 < max_grad_norm <= float_info.max),
         }
         return [name for name, valid in checks.items() if not valid]
 
