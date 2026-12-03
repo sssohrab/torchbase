@@ -157,6 +157,7 @@ class TrainingConfigSessionDictUnitTest(unittest.TestCase):
         self.assertEqual(TrainingConfigSessionDict(saved).to_dict(), saved)
         for value in (False, {"deterministic": 1}, {"check_outputs": "true"}, {"seed": -1}, {"seed": True},
                       {"seed": 2**32}, {"max_batches": 0}, {"overfit_batches": True}, {"max_batches": 1.5},
+                      {"capture_failure": 1},
                       {"max_batches": 1, "overfit_batches": 2}, {"unknown": True}):
             with self.subTest(debug=value), self.assertRaisesRegex(ValueError, "debug"):
                 TrainingConfigSessionDict({**self.base, "debug": value})

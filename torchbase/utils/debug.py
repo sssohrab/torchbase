@@ -17,6 +17,7 @@ class DebugOptions:
     check_inputs: bool = False
     check_outputs: bool = False
     check_parameters: bool = False
+    capture_failure: bool = False
     max_batches: int | None = None
     overfit_batches: int | None = None
 
@@ -30,7 +31,8 @@ class DebugOptions:
         if unknown:
             raise ValueError(f"Unknown debug options: {', '.join(sorted(map(str, unknown)))}.")
         options = cls(**config)
-        for name in ("deterministic", "anomaly_detection", "check_inputs", "check_outputs", "check_parameters"):
+        for name in ("deterministic", "anomaly_detection", "check_inputs", "check_outputs", "check_parameters",
+                     "capture_failure"):
             if type(getattr(options, name)) is not bool:
                 raise ValueError(f"debug.{name} must be a boolean.")
         if options.seed is not None and (type(options.seed) is not int or not 0 <= options.seed < 2**32):
