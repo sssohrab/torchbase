@@ -260,6 +260,120 @@ For a custom whole-epoch metric, override `BaseMetricsClass.get_epoch_metric(nam
 with keyword-only `update`, `compute`, `reset`, `state_dict` and `load_state_dict` methods. Its state is checkpointed
 and resets at the start of its dataset's next epoch, not when resuming inside an epoch.
 
+Set `config["session"]["max_grad_norm"] = 1.0` to clip dense gradients by their global L2 norm immediately before each
+optimizer step. The limit must be a positive finite number and defaults to `None` (disabled). With clipping enabled,
+TensorBoard shows the pre-clipping norm under `training/optimizer/grad_norm`, and a non-finite norm raises a
+`RuntimeError` before the optimizer step. Use the same limit when resuming the run.
+
+### Learning-rate schedules
+
+Scheduling is disabled by default. To enable it, override `init_scheduler()` and choose a cadence in the session config:
+
+```python
+class ScheduledSession(MyTrainingSession):
+    def init_scheduler(self):
+        return torch.optim.lr_scheduler.StepLR(self.optimizer, step_size=5, gamma=0.5)
+
+config["session"]["scheduler_interval"] = "epoch"
+```
+
+Use `"update"` to step immediately after each optimizer update or `"epoch"` to step after all validation datasets
+finish for an epoch. For `ReduceLROnPlateau`, use `"epoch"` and configure `scheduler_monitor` in the `session` section:
+
+```python
+config["session"]["scheduler_monitor"] = {
+    "dataset": "valid",           # name from ValidationDatasetsDict
+    "metric": "loss",
+    "aggregation": "batch_mean",
+}
+```
+
+`"batch_mean"` selects the sample-weighted mean of mini-batch values, including loss. `"epoch"` selects the result of
+a registered whole-epoch metric. TensorBoard logs each group's learning rate after the scheduler step, under
+`training/optimizer/lr_group_0`, `training/optimizer/lr_group_1`, and so on. The step axis counts optimizer updates
+or completed epochs according to the configured cadence.
+
+Checkpoints restore the scheduler, optimizer, and update count together. Use the same scheduler setup, cadence, and
+monitor when resuming, including any callables used by the scheduler. To apply a new schedule to existing weights,
+start a fresh run from those weights.
+
+### Gradient accumulation
+
+Set `config["session"]["accumulation_steps"] = 4` to collect gradients from up to four training mini-batches before
+each optimizer update. The setting must be a positive integer and defaults to `1`, which updates on every mini-batch.
+The session also updates on any remaining mini-batches before validation. Gradient clipping and update-based learning-rate
+schedules run once per optimizer update. Training loss and metrics still describe each mini-batch.
+
+Use a scalar loss that is the mean of equally weighted per-sample losses. Each mini-batch contributes in proportion to
+its sample count, including when batch sizes differ or the last window is short. Token- or mask-normalized losses with
+varying denominators need a training loop with an explicit normalizer. BatchNorm, batch-dependent losses, and stochastic
+operations can produce different results from a single forward pass over the combined batch.
+
+`checkpoint_interval` still counts mini-batches. An in-window checkpoint stores pending optimizer gradients and the
+window's mini-batch and sample counts. With dense gradients this can add roughly the size of one gradient tensor per
+optimizer parameter. Resume with the same `accumulation_steps` and optimizer parameter groups.
+
+### Numerical debugging
+
+In a typical deep learning experiment, the loss can suddenly become `NaN` or infinite. To track down the cause, you
+may want to catch the first mini-batch with an invalid loss or gradient and see whether the problem recurs in a short
+run. `torchbase` provides a debug mode for these checks.
+
+Set `config["session"]["debug"] = {}` to check training and validation losses for NaN and infinity. Debug mode also
+checks parameters' gradient buffers after every backward pass, even inside a gradient accumulation window. Validation
+checks any gradients already present and runs its usual forward pass without calculating new gradients. Failures report
+the phase, epoch, mini-batch, and value or parameter that failed the check.
+
+- Set `check_inputs`, `check_outputs`, or `check_parameters` to `True` in the `debug` dictionary for extra finite-value
+  checks. Parameter checks run before the forward pass and after each optimizer update. Leave the input and output
+  checks disabled when those tensors deliberately contain values such as `-inf` attention masks.
+- Set `anomaly_detection` to `True` to enable PyTorch autograd anomaly detection during the training forward and
+  backward passes. It can show the forward traceback for a failing backward operation. Detection slows training and
+  only covers errors PyTorch's autograd can trace. [PyTorch autograd docs](https://docs.pytorch.org/docs/stable/autograd.html#debugging-and-anomaly-detection)
+- Set `deterministic` to `True` to require PyTorch deterministic algorithms during session setup and training. Fresh
+  runs seed Python, NumPy, and PyTorch once with `seed` (default `0` in deterministic mode). You can also set `seed`
+  without enabling strict algorithms. Resuming uses the saved RNG states as usual. PyTorch may require extra backend
+  configuration for some operations, and reproducibility depends on the environment. [PyTorch reproducibility docs](https://docs.pytorch.org/docs/stable/notes/randomness.html)
+
+For a short diagnostic run, set one of these options in `debug`:
+
+- `{"max_batches": 2}` runs one training pass and one pass per validation dataset, each capped at two mini-batches.
+- `{"overfit_batches": 20}` repeats the first collated training batch 20 times. The count is in mini-batches, so accumulation
+  can reduce the number of optimizer updates. Fixed-batch runs skip validation and epoch-based scheduling.
+
+Both modes require `create_run_dir_afresh=True`. They log to a fresh `debug`-marked directory and skip checkpoint and
+best-model writes. To start from production weights, pass the production run's `source_run_dir_tag`. Full debug runs
+without either limit use normal checkpointing and can resume in place.
+
+### Capturing and replaying a failed training batch
+
+Set `config["session"]["debug"]["capture_failure"] = True` to keep a snapshot before each training mini-batch's
+forward pass. If the iteration raises an exception, torchbase writes an artifact under `failures/` in that run
+and reports its path. The last recovery checkpoint remains available for normal resumption.
+
+Call `replay_failure()` on the training subclass you used for the run:
+
+```python
+MyTrainingSession.replay_failure("path/to/run/failures/training-<id>.pth", runs_parent_dir="replays")
+```
+
+Replay runs that one mini-batch in a fresh directory with the saved debug settings. It restores the collated batch,
+model parameters and buffers, optimizer and scheduler state, pending gradients, progress, and the RNG states from
+before the forward pass. The original seed describes the starting RNG sequence. A later failure can happen after
+many draws and in-place mutations, so the seed or the RNG state saved after the failure is insufficient to recreate it.
+
+Capture defaults to disabled. It serializes the batch and state into memory on every training mini-batch, which adds
+memory and processing overhead. A failure also incurs a disk write. Artifacts contain the actual batch and model
+state. Replay covers single-process CPU or CUDA sessions and requires the same session subclass, compatible code and
+data, and the same PyTorch version and device.
+Batch and state values must be compatible with PyTorch's `weights_only=True` loader, such as ordinary tensors and
+Python containers. Use `prepare(session)` to reinstall experiment-owned hooks, Python state, or custom RNG generators
+before replay. The replay boundary is the base training iteration after collation, including forward, loss, backward,
+and any update in that iteration. Loader failures, validation, final epoch flushes, and nondeterministic or external
+effects are outside this boundary.
+
+### Resuming a run
+
 For various reasons, you may sometimes want to suspend the training process before it is finalized. `torchbase` provides
 you with the possibility to take over from the latest saved iteration of a past experiment, whether it was training
 or validating:
