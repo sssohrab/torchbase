@@ -297,6 +297,22 @@ Checkpoints restore the scheduler, optimizer, and update count together. Use the
 monitor when resuming, including any callables used by the scheduler. To apply a new schedule to existing weights,
 start a fresh run from those weights.
 
+### Gradient accumulation
+
+Set `config["session"]["accumulation_steps"] = 4` to collect gradients from up to four training mini-batches before
+each optimizer update. The setting must be a positive integer and defaults to `1`, which updates on every mini-batch.
+The session also updates on any remaining mini-batches before validation. Gradient clipping and update-based learning-rate
+schedules run once per optimizer update. Training loss and metrics still describe each mini-batch.
+
+Use a scalar loss that is the mean of equally weighted per-sample losses. Each mini-batch contributes in proportion to
+its sample count, including when batch sizes differ or the last window is short. Token- or mask-normalized losses with
+varying denominators need a training loop with an explicit normalizer. BatchNorm, batch-dependent losses, and stochastic
+operations can produce different results from a single forward pass over the combined batch.
+
+`checkpoint_interval` still counts mini-batches. An in-window checkpoint stores pending optimizer gradients and the
+window's mini-batch and sample counts. With dense gradients this can add roughly the size of one gradient tensor per
+optimizer parameter. Resume with the same `accumulation_steps` and optimizer parameter groups.
+
 ### Resuming a run
 
 For various reasons, you may sometimes want to suspend the training process before it is finalized. `torchbase` provides

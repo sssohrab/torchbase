@@ -56,6 +56,10 @@ class TrainingBaseSession(ABC):
         self.optimizer = self.init_optimizer()
         self.scheduler = self._init_scheduler()
         self.optimizer_updates = 0
+        self._accumulated_batches = 0
+        self._accumulated_samples = 0
+        if self.config_session.accumulation_steps > 1:
+            self.optimizer.zero_grad(set_to_none=True)
 
         self._loaded_checkpoint = None
         self.best_model_epoch = None
@@ -392,11 +396,44 @@ class TrainingBaseSession(ABC):
                                      self.progress_valid_dict[name])
         self._phase = checkpoint["phase"]
         self._validation_index = checkpoint["validation_index"]
+        self._restore_accumulation(checkpoint)
         self._check_loop_state()
         self.best_model_epoch = checkpoint["best_model_epoch"]
         if checkpoint["best_model"] is not None:
             atomic_torch_save(checkpoint["best_model"], os.path.join(self.run_dir, SAVED_NETWORK_NAME))
         RandomnessGeneratorStates.from_dict(checkpoint["rng_state"]).apply()
+
+    def _optimizer_parameters(self) -> list[torch.Tensor]:
+        return list(dict.fromkeys(parameter for group in self.optimizer.param_groups for parameter in group["params"]))
+
+    def _restore_accumulation(self, checkpoint: dict) -> None:
+        steps = self.config_session.accumulation_steps
+        if steps == 1 and "accumulation" not in checkpoint:
+            return
+        state = checkpoint.get("accumulation")
+        if (steps == 1 or not isinstance(state, dict)
+                or not {"steps", "batches", "samples", "gradients"} <= state.keys()
+                or type(state["steps"]) is not int or state["steps"] != steps):
+            raise ValueError("Checkpoint accumulation state does not match the configured accumulation_steps.")
+
+        batches, samples, gradients = state["batches"], state["samples"], state["gradients"]
+        if type(batches) is not int or type(samples) is not int:
+            raise ValueError("Invalid checkpoint accumulation progress.")
+        self._accumulated_batches = batches
+        self._accumulated_samples = samples
+        if batches == 0:
+            if gradients is not None:
+                raise ValueError("Invalid checkpoint gradients for an empty accumulation window.")
+            return
+
+        parameters = self._optimizer_parameters()
+        if not isinstance(gradients, list) or len(gradients) != len(parameters):
+            raise ValueError("Invalid checkpoint gradients for the optimizer parameters.")
+        for parameter, gradient in zip(parameters, gradients):
+            if gradient is not None and (not isinstance(gradient, torch.Tensor)
+                                         or gradient.shape != parameter.shape or gradient.dtype != parameter.dtype):
+                raise ValueError("A checkpoint gradient does not match its optimizer parameter.")
+            parameter.grad = None if gradient is None else gradient.to(parameter.device)
 
     @staticmethod
     def _dataloader_settings(loader) -> Dict:
@@ -451,6 +488,11 @@ class TrainingBaseSession(ABC):
         if self._phase != "training" and (epoch == 0 or self.progress_train.iter_current_epoch != 0
                                           or self.progress_train.samples_current_epoch != 0):
             raise ValueError("Inconsistent checkpoint training progress.")
+        batches, samples = self._accumulated_batches, self._accumulated_samples
+        if (batches != self.progress_train.iter_current_epoch % self.config_session.accumulation_steps
+                or (samples == 0) != (batches == 0)
+                or not batches <= samples <= self.progress_train.samples_current_epoch):
+            raise ValueError("Inconsistent checkpoint accumulation progress.")
         for ind, name in enumerate(self.datasets_valid_dict.names):
             progress = self.progress_valid_dict[name]
             expected_epoch = epoch - int(self._phase == "validation" and ind >= index)
@@ -500,6 +542,13 @@ class TrainingBaseSession(ABC):
             "best_model_epoch": best_model_epoch,
             "rng_state": RandomnessGeneratorStates().to_dict(),
         }
+        if self.config_session.accumulation_steps > 1:
+            gradients = None
+            if self._accumulated_batches:
+                gradients = [parameter.grad for parameter in self._optimizer_parameters()]
+            checkpoint["accumulation"] = {"steps": self.config_session.accumulation_steps,
+                                          "batches": self._accumulated_batches, "samples": self._accumulated_samples,
+                                          "gradients": gradients}
         atomic_torch_save(checkpoint, checkpoint_path)
         self.best_model_epoch = best_model_epoch
         if is_best:
@@ -621,9 +670,7 @@ class TrainingBaseSession(ABC):
     def _step_optimizer(self) -> None:
         grad_norm = None
         if self.config_session.max_grad_norm is not None:
-            parameters = dict.fromkeys(
-                parameter for group in self.optimizer.param_groups for parameter in group["params"])
-            grad_norm = torch.nn.utils.clip_grad_norm_(parameters, self.config_session.max_grad_norm,
+            grad_norm = torch.nn.utils.clip_grad_norm_(self._optimizer_parameters(), self.config_session.max_grad_norm,
                                                       error_if_nonfinite=True)
         self.optimizer.step()
         self.optimizer_updates += 1
@@ -632,16 +679,39 @@ class TrainingBaseSession(ABC):
         if grad_norm is not None:
             self.writer.add_scalar("training/optimizer/grad_norm", grad_norm, self.optimizer_updates)
 
+    def _finish_accumulation(self) -> None:
+        with torch.no_grad():
+            for parameter in self._optimizer_parameters():
+                if parameter.grad is not None:
+                    parameter.grad.div_(self._accumulated_samples)
+        self._step_optimizer()
+        self.optimizer.zero_grad(set_to_none=True)
+        self._accumulated_batches = 0
+        self._accumulated_samples = 0
+
     def do_one_training_iteration(self, mini_batch: Dict[str, Any | torch.Tensor]) -> None:
         self.network.train()
         outs_dict = self.forward_pass(mini_batch)
         loss = self.loss_function(**_keyword_arguments(self.loss_function, outs_dict))
         assert not torch.isnan(loss), "A NaN value detected during loss function evaluation."
 
-        self.optimizer.zero_grad()
-        loss.backward()
-        self._step_optimizer()
-        self.progress_train.increment_iter(self.infer_mini_batch_size(mini_batch))
+        if self.config_session.accumulation_steps == 1:
+            self.optimizer.zero_grad()
+            loss.backward()
+            self._step_optimizer()
+            mini_batch_size = self.infer_mini_batch_size(mini_batch)
+        else:
+            mini_batch_size = self.infer_mini_batch_size(mini_batch)
+            if mini_batch_size <= 0:
+                raise ValueError("Gradient accumulation requires a nonempty mini-batch.")
+            # For a sample-mean loss, accumulate summed gradients and divide by the
+            # actual sample count once the entire window has contributed.
+            (loss * mini_batch_size).backward()
+            self._accumulated_batches += 1
+            self._accumulated_samples += mini_batch_size
+            if self._accumulated_batches == self.config_session.accumulation_steps:
+                self._finish_accumulation()
+        self.progress_train.increment_iter(mini_batch_size)
         # `outs_dict` is supposed to have all key-value pairs required by functionals in metrics.
         self.value_logger_train.update(self.loggable_train(**{"loss_tensor": loss}, **outs_dict),
                                        metric_inputs=outs_dict)
@@ -690,6 +760,10 @@ class TrainingBaseSession(ABC):
                                               len(self.dataloader_train),
                                               self.value_logger_train.current_values["loss"]))
 
+        # The last mini-batch checkpoint can still contain a partial window. On
+        # recovery the exhausted loader leads back here to apply that update once.
+        if self._accumulated_batches:
+            self._finish_accumulation()
         self._write_epoch_metrics(self.value_logger_train, "training", self.progress_train.epoch + 1)
         self.progress_train.increment_epoch()
 
