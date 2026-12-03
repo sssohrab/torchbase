@@ -79,6 +79,8 @@ class TrainingConfigSessionDictUnitTest(unittest.TestCase):
         self.assertEqual(config.checkpoint_interval, 100)
         self.assertIsNone(config.loss_function_params)
         self.assertIsNone(config.max_grad_norm)
+        self.assertIsNone(config.scheduler_interval)
+        self.assertIsNone(config.scheduler_monitor)
 
     def test_nested_parameters_and_export_are_independent(self):
         self.base["loss_function_params"] = {"weights": [1.0, 2.0], "options": {"reduction": "mean"}}
@@ -140,6 +142,23 @@ class TrainingConfigSessionDictUnitTest(unittest.TestCase):
         for value in (None, [], "config", 1):
             with self.subTest(value=value), self.assertRaises(TypeError):
                 TrainingConfigSessionDict(value)
+
+    def test_scheduler_monitor_is_validated_and_copied(self):
+        monitor = {"dataset": "valid", "metric": "loss", "aggregation": "batch_mean"}
+        config = TrainingConfigSessionDict({**self.base, "scheduler_interval": "epoch", "scheduler_monitor": monitor})
+        monitor["dataset"] = "changed"
+        saved = json.loads(json.dumps(config.to_dict()))
+        self.assertEqual(saved["scheduler_monitor"]["dataset"], "valid")
+        self.assertEqual(TrainingConfigSessionDict(saved).to_dict(), saved)
+
+        for value in ({}, [], {**monitor, "metric": ""}, {**monitor, "aggregation": "iterations"}):
+            with self.subTest(monitor=value), self.assertRaisesRegex(ValueError, "scheduler_monitor"):
+                TrainingConfigSessionDict({**self.base, "scheduler_interval": "epoch", "scheduler_monitor": value})
+        with self.assertRaisesRegex(ValueError, "scheduler_monitor"):
+            TrainingConfigSessionDict({**self.base, "scheduler_interval": "update", "scheduler_monitor": monitor})
+        for value in (True, "batch", []):
+            with self.subTest(interval=value), self.assertRaisesRegex(ValueError, "scheduler_interval"):
+                TrainingConfigSessionDict({**self.base, "scheduler_interval": value})
 
     def test_is_valid_after_editing_a_field(self):
         config = TrainingConfigSessionDict(self.base)

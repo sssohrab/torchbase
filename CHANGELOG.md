@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Add optional global L2 gradient-norm clipping before optimizer updates and log the pre-clipping norm to TensorBoard.
+- Add checkpointed PyTorch learning-rate schedulers with per-update or per-epoch stepping, explicit validation monitoring,
+  and TensorBoard learning rates for each optimizer parameter group.
 
 ## 0.2.0 - 2026-09-14
 

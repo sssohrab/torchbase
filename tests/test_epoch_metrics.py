@@ -307,9 +307,9 @@ class EpochMetricSessionUnitTest(unittest.TestCase):
         self.storage = tempfile.TemporaryDirectory()
         self.addCleanup(self.storage.cleanup)
 
-    def make_session(self, tag, source=None, epochs=2):
+    def make_session(self, tag, source=None, epochs=2, **session_settings):
         config = ResumeSession.get_config(epochs)
-        config["session"]["checkpoint_interval"] = 1
+        config["session"].update(checkpoint_interval=1, **session_settings)
         config["metrics"] = {"BinaryClassificationMetrics": NAMES}
         session = ClassificationSession(config, runs_parent_dir=self.storage.name, tag_postfix=tag if source is None else None,
                                         create_run_dir_afresh=source is None, source_run_dir_tag=source)
@@ -323,6 +323,20 @@ class EpochMetricSessionUnitTest(unittest.TestCase):
                 self.assertAlmostEqual(logger.epoch_values[name], reference_score(
                     name, dataset[:]["target"], dataset[:]["probability"]))
                 self.assertEqual(sum(logger.epoch_metrics[name].state_dict()["counts"]), len(dataset))
+
+    def test_plateau_scheduler_monitors_the_selected_whole_epoch_metric(self):
+        def init_scheduler(session):
+            return torch.optim.lr_scheduler.ReduceLROnPlateau(session.optimizer, mode="max")
+
+        metric = "f1_score_macro"
+        with patch.object(ClassificationSession, "init_scheduler", init_scheduler):
+            session = self.make_session("epoch-monitor", epochs=1, scheduler_interval="epoch", scheduler_monitor={
+                "dataset": "valid", "metric": metric, "aggregation": "epoch"})
+        session.train()
+        values = session.value_logger_valid_dict["valid"]
+        self.assertAlmostEqual(session.scheduler.best, values.epoch_values[metric])
+        self.assertNotAlmostEqual(session.scheduler.best, values.average_of_epoch[metric])
+        self.assertNotAlmostEqual(session.scheduler.best, session.value_logger_valid_dict["demo"].epoch_values[metric])
 
     def test_training_validation_and_demo_reset_independently_each_epoch(self):
         session = self.make_session("reset")

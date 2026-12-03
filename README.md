@@ -265,6 +265,40 @@ optimizer step. The limit must be a positive finite number and defaults to `None
 TensorBoard shows the pre-clipping norm under `training/optimizer/grad_norm`, and a non-finite norm raises a
 `RuntimeError` before the optimizer step. Use the same limit when resuming the run.
 
+### Learning-rate schedules
+
+Scheduling is disabled by default. To enable it, override `init_scheduler()` and choose a cadence in the session config:
+
+```python
+class ScheduledSession(MyTrainingSession):
+    def init_scheduler(self):
+        return torch.optim.lr_scheduler.StepLR(self.optimizer, step_size=5, gamma=0.5)
+
+config["session"]["scheduler_interval"] = "epoch"
+```
+
+Use `"update"` to step immediately after each optimizer update or `"epoch"` to step after all validation datasets
+finish for an epoch. For `ReduceLROnPlateau`, use `"epoch"` and configure `scheduler_monitor` in the `session` section:
+
+```python
+config["session"]["scheduler_monitor"] = {
+    "dataset": "valid",           # name from ValidationDatasetsDict
+    "metric": "loss",
+    "aggregation": "batch_mean",
+}
+```
+
+`"batch_mean"` selects the sample-weighted mean of mini-batch values, including loss. `"epoch"` selects the result of
+a registered whole-epoch metric. TensorBoard logs each group's learning rate after the scheduler step, under
+`training/optimizer/lr_group_0`, `training/optimizer/lr_group_1`, and so on. The step axis counts optimizer updates
+or completed epochs according to the configured cadence.
+
+Checkpoints restore the scheduler, optimizer, and update count together. Use the same scheduler setup, cadence, and
+monitor when resuming, including any callables used by the scheduler. To apply a new schedule to existing weights,
+start a fresh run from those weights.
+
+### Resuming a run
+
 For various reasons, you may sometimes want to suspend the training process before it is finalized. `torchbase` provides
 you with the possibility to take over from the latest saved iteration of a past experiment, whether it was training
 or validating:

@@ -8,6 +8,7 @@ from torchbase.utils.checkpoint import atomic_torch_save
 
 import numpy as np
 import torch
+from torch.optim.lr_scheduler import LRScheduler, ReduceLROnPlateau
 from torch.utils.tensorboard import SummaryWriter
 from torchdata.stateful_dataloader import StatefulDataLoader
 from torch.utils.data import Dataset as TorchDataset
@@ -53,6 +54,8 @@ class TrainingBaseSession(ABC):
         self.network = self._init_network()
 
         self.optimizer = self.init_optimizer()
+        self.scheduler = self._init_scheduler()
+        self.optimizer_updates = 0
 
         self._loaded_checkpoint = None
         self.best_model_epoch = None
@@ -97,14 +100,15 @@ class TrainingBaseSession(ABC):
 
         self.hparams_dict = self.init_hparams_dict()
 
-        if not create_run_dir_afresh:
-            try:
+        try:
+            self._validate_scheduler_monitor()
+            if not create_run_dir_afresh:
                 # Initialization consumes randomness while rebuilding data and
                 # the network. Restore continuation randomness only afterwards.
                 self._restore_training_state()
-            except Exception:
-                self.writer.close()
-                raise
+        except Exception:
+            self.writer.close()
+            raise
         self._loaded_checkpoint = None
 
     @staticmethod
@@ -290,6 +294,63 @@ class TrainingBaseSession(ABC):
 
         return optimizer
 
+    def init_scheduler(self) -> LRScheduler | None:
+        """Return an optional native PyTorch scheduler bound to self.optimizer."""
+        return None
+
+    def _init_scheduler(self) -> LRScheduler | None:
+        scheduler = self.init_scheduler()
+        interval = self.config_session.scheduler_interval
+        monitor = self.config_session.scheduler_monitor
+        if (scheduler is None) != (interval is None):
+            raise ValueError("An init_scheduler() result and scheduler_interval must be supplied together.")
+        if scheduler is not None:
+            if not isinstance(scheduler, LRScheduler) or scheduler.optimizer is not self.optimizer:
+                raise ValueError("init_scheduler() must return a PyTorch LRScheduler bound to self.optimizer.")
+            if isinstance(scheduler, ReduceLROnPlateau) != (monitor is not None):
+                raise ValueError("scheduler_monitor is required for ReduceLROnPlateau and allowed only for it.")
+        return scheduler
+
+    def _validate_scheduler_monitor(self) -> None:
+        monitor = self.config_session.scheduler_monitor
+        if monitor is not None:
+            dataset, metric = monitor["dataset"], monitor["metric"]
+            if dataset not in self.value_logger_valid_dict:
+                raise ValueError(f"scheduler_monitor refers to an unknown validation dataset: {dataset!r}.")
+            logger = self.value_logger_valid_dict[dataset]
+            available = logger.epoch_metrics if monitor["aggregation"] == "epoch" else logger.average_of_epoch
+            if metric not in available:
+                raise ValueError(f"scheduler_monitor metric {metric!r} is unavailable with "
+                                 f"{monitor['aggregation']!r} aggregation for validation dataset {dataset!r}.")
+
+    def _scheduler_settings(self) -> dict | None:
+        if self.scheduler is None:
+            return None
+        scheduler_type = type(self.scheduler)
+        return {"type": f"{scheduler_type.__module__}.{scheduler_type.__qualname__}",
+                "interval": self.config_session.scheduler_interval, "monitor": self.config_session.scheduler_monitor}
+
+    def _restore_scheduler(self, checkpoint: dict) -> None:
+        if self.scheduler is None and "scheduler" not in checkpoint and "optimizer_updates" not in checkpoint:
+            # Checkpoints predating schedulers used one optimizer update per training mini-batch.
+            updates = checkpoint["progress_train"]["iter_total"]
+        else:
+            if "scheduler" not in checkpoint or "optimizer_updates" not in checkpoint:
+                raise ValueError("Invalid checkpoint: required scheduling state is missing.")
+            updates = checkpoint["optimizer_updates"]
+            saved = checkpoint["scheduler"]
+            if self.scheduler is not None:
+                if (not isinstance(saved, dict) or saved.get("settings") != self._scheduler_settings()
+                        or not isinstance(saved.get("state"), dict)
+                        or not self.scheduler.state_dict().keys() <= saved["state"].keys()):
+                    raise ValueError("Checkpoint scheduler type, settings or state do not match the current session.")
+                self.scheduler.load_state_dict(saved["state"])
+            elif saved is not None:
+                raise ValueError("Checkpoint scheduler does not match the current session without a scheduler.")
+        if type(updates) is not int or updates < 0:
+            raise ValueError("Invalid checkpoint optimizer update count.")
+        self.optimizer_updates = updates
+
     def load_network_and_optimizer_states_if_relevant(self, source_run_dir_tag: None | str,
                                                       create_run_dir_afresh: bool) -> None:
         if source_run_dir_tag is None:
@@ -307,6 +368,8 @@ class TrainingBaseSession(ABC):
             raise ValueError("Invalid checkpoint: required training state is missing.")
         self.network.load_state_dict(checkpoint["network"])
         if not create_run_dir_afresh:
+            # The scheduler is constructed and restored before loading the optimizer's saved learning rates.
+            self._restore_scheduler(checkpoint)
             self.optimizer.load_state_dict(checkpoint["optimizer"])
             self._loaded_checkpoint = checkpoint
 
@@ -421,6 +484,9 @@ class TrainingBaseSession(ABC):
             "validation_names": list(self.datasets_valid_dict.names),
             "network": network_state,
             "optimizer": self.optimizer.state_dict(),
+            "optimizer_updates": self.optimizer_updates,
+            "scheduler": (None if self.scheduler is None else
+                          {"settings": self._scheduler_settings(), "state": self.scheduler.state_dict()}),
             "progress_train": self.progress_train.state_dict(),
             "values_logger_train": self.value_logger_train.state_dict(),
             "dataloader_train": self._dataloader_state(self.dataloader_train, self.progress_train),
@@ -541,6 +607,31 @@ class TrainingBaseSession(ABC):
 
         return mini_batch_size
 
+    def _step_scheduler(self, step: int) -> None:
+        monitor = self.config_session.scheduler_monitor
+        if monitor is None:
+            self.scheduler.step()
+        else:
+            logger = self.value_logger_valid_dict[monitor["dataset"]]
+            values = logger.epoch_values if monitor["aggregation"] == "epoch" else logger.average_of_epoch
+            self.scheduler.step(values[monitor["metric"]])
+        for index, group in enumerate(self.optimizer.param_groups):
+            self.writer.add_scalar(f"training/optimizer/lr_group_{index}", group["lr"], step)
+
+    def _step_optimizer(self) -> None:
+        grad_norm = None
+        if self.config_session.max_grad_norm is not None:
+            parameters = dict.fromkeys(
+                parameter for group in self.optimizer.param_groups for parameter in group["params"])
+            grad_norm = torch.nn.utils.clip_grad_norm_(parameters, self.config_session.max_grad_norm,
+                                                      error_if_nonfinite=True)
+        self.optimizer.step()
+        self.optimizer_updates += 1
+        if self.config_session.scheduler_interval == "update":
+            self._step_scheduler(self.optimizer_updates)
+        if grad_norm is not None:
+            self.writer.add_scalar("training/optimizer/grad_norm", grad_norm, self.optimizer_updates)
+
     def do_one_training_iteration(self, mini_batch: Dict[str, Any | torch.Tensor]) -> None:
         self.network.train()
         outs_dict = self.forward_pass(mini_batch)
@@ -549,16 +640,8 @@ class TrainingBaseSession(ABC):
 
         self.optimizer.zero_grad()
         loss.backward()
-        grad_norm = None
-        if self.config_session.max_grad_norm is not None:
-            parameters = dict.fromkeys(
-                parameter for group in self.optimizer.param_groups for parameter in group["params"])
-            grad_norm = torch.nn.utils.clip_grad_norm_(parameters, self.config_session.max_grad_norm,
-                                                      error_if_nonfinite=True)
-        self.optimizer.step()
+        self._step_optimizer()
         self.progress_train.increment_iter(self.infer_mini_batch_size(mini_batch))
-        if grad_norm is not None:
-            self.writer.add_scalar("training/optimizer/grad_norm", grad_norm, self.progress_train.iter_total)
         # `outs_dict` is supposed to have all key-value pairs required by functionals in metrics.
         self.value_logger_train.update(self.loggable_train(**{"loss_tensor": loss}, **outs_dict),
                                        metric_inputs=outs_dict)
@@ -666,6 +749,10 @@ class TrainingBaseSession(ABC):
             # Individual best records must not change until every validation set
             # has finished, so interrupted validation cannot change the votes.
             self._phase = "selection"
+            # The selection checkpoint precedes the epoch scheduler step. The next
+            # checkpoint commits both the updated scheduler and the next epoch's phase.
+            if self.config_session.scheduler_interval == "epoch":
+                self._step_scheduler(self.progress_train.epoch)
             i_epoch = self.progress_train.epoch - 1
             vote_for_epoch_as_successful: List[bool] = []
             for ind_set, valid_dataset_name in enumerate(self.datasets_valid_dict.names):
