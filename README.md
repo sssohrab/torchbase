@@ -313,6 +313,34 @@ operations can produce different results from a single forward pass over the com
 window's mini-batch and sample counts. With dense gradients this can add roughly the size of one gradient tensor per
 optimizer parameter. Resume with the same `accumulation_steps` and optimizer parameter groups.
 
+### Numerical debugging
+
+Set `config["session"]["debug"] = {}` to check training and validation losses for NaN and infinity. Debug mode also
+checks parameters' gradient buffers after every backward pass, even inside a gradient accumulation window. Validation
+checks any gradients already present and runs its usual forward pass without calculating new gradients. Failures report
+the phase, epoch, mini-batch, and value or parameter that failed the check.
+
+- Set `check_inputs`, `check_outputs`, or `check_parameters` to `True` in the `debug` dictionary for extra finite-value
+  checks. Parameter checks run before the forward pass and after each optimizer update. Leave the input and output
+  checks disabled when those tensors deliberately contain values such as `-inf` attention masks.
+- Set `anomaly_detection` to `True` to enable PyTorch autograd anomaly detection during the training forward and
+  backward passes. It can show the forward traceback for a failing backward operation. Detection slows training and
+  only covers errors PyTorch's autograd can trace. [PyTorch autograd docs](https://docs.pytorch.org/docs/stable/autograd.html#debugging-and-anomaly-detection)
+- Set `deterministic` to `True` to require PyTorch deterministic algorithms during session setup and training. Fresh
+  runs seed Python, NumPy, and PyTorch once with `seed` (default `0` in deterministic mode). You can also set `seed`
+  without enabling strict algorithms. Resuming uses the saved RNG states as usual. PyTorch may require extra backend
+  configuration for some operations, and reproducibility depends on the environment. [PyTorch reproducibility docs](https://docs.pytorch.org/docs/stable/notes/randomness.html)
+
+For a short diagnostic run, set one of these options in `debug`:
+
+- `{"max_batches": 2}` runs one training pass and one pass per validation dataset, each capped at two mini-batches.
+- `{"overfit_batches": 20}` repeats the first collated training batch 20 times. The count is in mini-batches, so accumulation
+  can reduce the number of optimizer updates. Fixed-batch runs skip validation and epoch-based scheduling.
+
+Both modes require `create_run_dir_afresh=True`. They log to a fresh `debug`-marked directory and skip checkpoint and
+best-model writes. To start from production weights, pass the production run's `source_run_dir_tag`. Full debug runs
+without either limit use normal checkpointing and can resume in place.
+
 ### Resuming a run
 
 For various reasons, you may sometimes want to suspend the training process before it is finalized. `torchbase` provides

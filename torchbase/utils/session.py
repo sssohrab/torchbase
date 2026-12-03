@@ -4,6 +4,8 @@ import math
 from sys import float_info
 from typing import Dict, Tuple
 
+from torchbase.utils.debug import DebugOptions
+
 import torch
 import numpy as np
 import random
@@ -110,6 +112,7 @@ class TrainingConfigSessionDict:
     scheduler_interval: str | None = None
     scheduler_monitor: dict[str, str] | None = None
     accumulation_steps: int = 1
+    debug: DebugOptions | None = None
 
     def __init__(self, config: dict):
         if not isinstance(config, dict):
@@ -124,6 +127,7 @@ class TrainingConfigSessionDict:
             raise ValueError("Missing required session config fields: {}".format(", ".join(missing)))
         for field_info in fields(self):
             setattr(self, field_info.name, config.get(field_info.name, field_info.default))
+        self.debug = DebugOptions.from_dict(self.debug)
         invalid = self._invalid_fields()
         if invalid:
             raise ValueError("Invalid session config fields: {}".format(", ".join(invalid)))
@@ -163,6 +167,7 @@ class TrainingConfigSessionDict:
                 and all(isinstance(value, str) and value for value in monitor.values())
                 and monitor["aggregation"] in ("batch_mean", "epoch")),
             "accumulation_steps": type(self.accumulation_steps) is int and self.accumulation_steps > 0,
+            "debug": self.debug is None or isinstance(self.debug, DebugOptions),
         }
         return [name for name, valid in checks.items() if not valid]
 

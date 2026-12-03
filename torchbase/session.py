@@ -5,6 +5,7 @@ from torchbase.utils.data import ValidationDatasetsDict
 from torchbase.utils.metrics import BaseMetricsClass, _keyword_arguments
 from torchbase.utils.logger import ProgressManager, ValuesLogger, LoggableParams
 from torchbase.utils.checkpoint import atomic_torch_save
+from torchbase.utils.debug import check_finite
 
 import numpy as np
 import torch
@@ -16,11 +17,16 @@ from torch.utils.data import Dataset as TorchDataset
 from datasets import Dataset
 
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
+from copy import deepcopy
+from itertools import islice
 from typing import Dict, List, Tuple, Any, Callable
+from uuid import uuid4
 import os
 import random
 import json
 import shutil
+import sys
 
 SAVED_NETWORK_NAME = "network.pth"
 SAVED_RNG_NAME = "rng_states.json"
@@ -36,11 +42,34 @@ class TrainingBaseSession(ABC):
                  tag_postfix: None | str = None):
 
         self.config_session, self.config_data, self.config_metrics, self.config_network = self.setup_configs(config)
+        if self._bounded_debug:
+            if not create_run_dir_afresh:
+                raise ValueError("A bounded debug run requires create_run_dir_afresh=True.")
+            if tag_postfix is not None and not isinstance(tag_postfix, str):
+                raise TypeError("tag_postfix must be a string.")
+            suffix = f"_{tag_postfix}" if tag_postfix else ""
+            tag_postfix = f"debug-{uuid4().hex[:8]}{suffix}"
+        with self._debug_execution():
+            self._initialize_run(runs_parent_dir, create_run_dir_afresh, source_run_dir_tag, tag_postfix)
+
+    @property
+    def _bounded_debug(self) -> bool:
+        debug = self.config_session.debug
+        return debug is not None and debug.bounded
+
+    def _debug_execution(self):
+        debug = self.config_session.debug
+        return nullcontext() if debug is None else debug.execution(self.config_session.device_name)
+
+    def _initialize_run(self, runs_parent_dir: str | None, create_run_dir_afresh: bool,
+                        source_run_dir_tag: str | None, tag_postfix: str | None) -> None:
         self.run_dir = self.setup_run_dir_for_logging(runs_parent_dir,
                                                       create_run_dir_afresh,
                                                       source_run_dir_tag,
                                                       tag_postfix)
 
+        if create_run_dir_afresh and self.config_session.debug is not None:
+            self.config_session.debug.seed_fresh_run()
         self.configure_states_dir_and_randomness_sources(self.run_dir, create_run_dir_afresh)
         self.save_config_to_run_dir(create_run_dir_afresh)
 
@@ -667,50 +696,109 @@ class TrainingBaseSession(ABC):
         for index, group in enumerate(self.optimizer.param_groups):
             self.writer.add_scalar(f"training/optimizer/lr_group_{index}", group["lr"], step)
 
-    def _step_optimizer(self) -> None:
+    def _batch_location(self, valid_dataset_name: str | None = None, *, offset: int = 1) -> str:
+        if valid_dataset_name is None:
+            phase, progress = "training", self.progress_train
+        else:
+            phase, progress = f"validation {valid_dataset_name!r}", self.progress_valid_dict[valid_dataset_name]
+        return f"{phase}, epoch {progress.epoch + 1}, mini-batch {progress.iter_current_epoch + offset}"
+
+    def _check_debug_parameters(self, location: str, *, gradients: bool = False) -> None:
+        parameters = {param: name for name, param in self.network.named_parameters()}
+        for index, param in enumerate(self._optimizer_parameters()):
+            parameters.setdefault(param, f"optimizer parameter {index}")
+        for param, name in parameters.items():
+            if gradients:
+                check_finite(param.grad, location, f"gradient for {name!r}")
+            else:
+                check_finite(param, location, f"parameter {name!r}")
+
+    def _forward_pass_checked(self, mini_batch, location):
+        debug = self.config_session.debug
+        if debug is None:
+            return self.forward_pass(mini_batch)
+        if debug.check_parameters:
+            self._check_debug_parameters(location)
+        if debug.check_inputs:
+            check_finite(mini_batch, location, "input")
+        try:
+            outputs = self.forward_pass(mini_batch)
+        except RuntimeError as error:
+            raise RuntimeError(f"{location}: forward failed: {error}") from error
+        if debug.check_outputs:
+            check_finite(outputs, location, "output")
+        return outputs
+
+    def _backward_checked(self, loss, location):
+        debug = self.config_session.debug
+        if debug is None:
+            loss.backward()
+            return
+        try:
+            loss.backward()
+        except RuntimeError as error:
+            raise RuntimeError(f"{location}: backward failed: {error}") from error
+        self._check_debug_parameters(location, gradients=True)
+
+    def _step_optimizer(self, location: str) -> None:
+        debug = self.config_session.debug
         grad_norm = None
         if self.config_session.max_grad_norm is not None:
-            grad_norm = torch.nn.utils.clip_grad_norm_(self._optimizer_parameters(), self.config_session.max_grad_norm,
-                                                      error_if_nonfinite=True)
+            try:
+                grad_norm = torch.nn.utils.clip_grad_norm_(self._optimizer_parameters(),
+                                                          self.config_session.max_grad_norm, error_if_nonfinite=True)
+            except RuntimeError as error:
+                if debug is None:
+                    raise
+                raise RuntimeError(f"{location}: gradient clipping failed: {error}") from error
         self.optimizer.step()
+        if debug is not None and debug.check_parameters:
+            self._check_debug_parameters(location)
         self.optimizer_updates += 1
         if self.config_session.scheduler_interval == "update":
             self._step_scheduler(self.optimizer_updates)
         if grad_norm is not None:
             self.writer.add_scalar("training/optimizer/grad_norm", grad_norm, self.optimizer_updates)
 
-    def _finish_accumulation(self) -> None:
+    def _finish_accumulation(self, location: str) -> None:
         with torch.no_grad():
             for parameter in self._optimizer_parameters():
                 if parameter.grad is not None:
                     parameter.grad.div_(self._accumulated_samples)
-        self._step_optimizer()
+        if self.config_session.debug is not None:
+            self._check_debug_parameters(location, gradients=True)
+        self._step_optimizer(location)
         self.optimizer.zero_grad(set_to_none=True)
         self._accumulated_batches = 0
         self._accumulated_samples = 0
 
     def do_one_training_iteration(self, mini_batch: Dict[str, Any | torch.Tensor]) -> None:
         self.network.train()
-        outs_dict = self.forward_pass(mini_batch)
-        loss = self.loss_function(**_keyword_arguments(self.loss_function, outs_dict))
-        assert not torch.isnan(loss), "A NaN value detected during loss function evaluation."
+        location = self._batch_location()
+        debug = self.config_session.debug
+        with torch.autograd.set_detect_anomaly(True) if debug is not None and debug.anomaly_detection else nullcontext():
+            outs_dict = self._forward_pass_checked(mini_batch, location)
+            loss = self.loss_function(**_keyword_arguments(self.loss_function, outs_dict))
+            if debug is not None:
+                check_finite(loss, location, "loss")
+            elif torch.isnan(loss).any().item():
+                raise FloatingPointError(f"{location}: NaN loss.")
 
-        if self.config_session.accumulation_steps == 1:
-            self.optimizer.zero_grad()
-            loss.backward()
-            self._step_optimizer()
-            mini_batch_size = self.infer_mini_batch_size(mini_batch)
-        else:
-            mini_batch_size = self.infer_mini_batch_size(mini_batch)
-            if mini_batch_size <= 0:
-                raise ValueError("Gradient accumulation requires a nonempty mini-batch.")
-            # For a sample-mean loss, accumulate summed gradients and divide by the
-            # actual sample count once the entire window has contributed.
-            (loss * mini_batch_size).backward()
-            self._accumulated_batches += 1
-            self._accumulated_samples += mini_batch_size
-            if self._accumulated_batches == self.config_session.accumulation_steps:
-                self._finish_accumulation()
+            if self.config_session.accumulation_steps == 1:
+                self.optimizer.zero_grad()
+                self._backward_checked(loss, location)
+                self._step_optimizer(location)
+                mini_batch_size = self.infer_mini_batch_size(mini_batch)
+            else:
+                mini_batch_size = self.infer_mini_batch_size(mini_batch)
+                if mini_batch_size <= 0:
+                    raise ValueError("Gradient accumulation requires a nonempty mini-batch.")
+                # Accumulate summed gradients for the sample-mean loss.
+                self._backward_checked(loss * mini_batch_size, location)
+                self._accumulated_batches += 1
+                self._accumulated_samples += mini_batch_size
+                if self._accumulated_batches == self.config_session.accumulation_steps:
+                    self._finish_accumulation(location)
         self.progress_train.increment_iter(mini_batch_size)
         # `outs_dict` is supposed to have all key-value pairs required by functionals in metrics.
         self.value_logger_train.update(self.loggable_train(**{"loss_tensor": loss}, **outs_dict),
@@ -723,10 +811,14 @@ class TrainingBaseSession(ABC):
 
     def do_one_validation_iteration(self, mini_batch: Dict[str, Any | torch.Tensor], valid_dataset_name: str) -> None:
         self.network.eval()
+        location = self._batch_location(valid_dataset_name)
         with torch.no_grad():
-            outs_dict = self.forward_pass(mini_batch)
+            outs_dict = self._forward_pass_checked(mini_batch, location)
 
         loss = self.loss_function(**_keyword_arguments(self.loss_function, outs_dict))
+        if self.config_session.debug is not None:
+            check_finite(loss, location, "loss")
+            self._check_debug_parameters(location, gradients=True)
         self.progress_valid_dict[valid_dataset_name].increment_iter(self.infer_mini_batch_size(mini_batch))
         self.value_logger_valid_dict[valid_dataset_name].update(
             self.loggable_valid_dict[valid_dataset_name](**{"loss_tensor": loss}, **outs_dict), metric_inputs=outs_dict)
@@ -744,54 +836,89 @@ class TrainingBaseSession(ABC):
         for name, value in logger.epoch_values.items():
             self.writer.add_scalar("{}/{}/epochs".format(prefix, name), value, epoch)
 
+    def _limit_debug_batches(self, batches):
+        debug = self.config_session.debug
+        if debug is not None and debug.max_batches is not None:
+            return islice(batches, min(debug.max_batches, sys.maxsize))
+        return batches
+
+    def _training_batches(self):
+        batches = self._dataloader_iterator(self.dataloader_train)
+        debug = self.config_session.debug
+        if debug is not None and debug.overfit_batches is not None:
+            first = next(batches, None)
+            if first is None:
+                raise RuntimeError("A fixed-batch debug run requires at least one training mini-batch.")
+            return (deepcopy(first) for _ in range(debug.overfit_batches))
+        return self._limit_debug_batches(batches)
+
+    def _report_batch_progress(self, phase: str, progress: ProgressManager, logger: ValuesLogger, batches: int) -> None:
+        debug = self.config_session.debug
+        epochs = self.config_session.num_epochs
+        if self._bounded_debug:
+            epochs = 1
+            batches = debug.overfit_batches if debug.overfit_batches is not None else min(batches, debug.max_batches)
+        epoch_width = len(str(max(1, epochs - 1)))
+        batch_width = len(str(max(1, batches - 1)))
+        self.print(f"{phase} | epoch = {progress.epoch + 1:0{epoch_width}d}/{epochs}\t"
+                   f"iter = {progress.iter_current_epoch:0{batch_width}d}/{batches}\t"
+                   f"loss = {logger.current_values['loss']:.5f}")
+
     def do_one_training_epoch(self) -> None:
         # TODO (#13): Progress bar à la tqdm?
-        for (ind, mini_batch) in enumerate(self._dataloader_iterator(self.dataloader_train)):
+        for mini_batch in self._training_batches():
             self.do_one_training_iteration(mini_batch)
-            if self.progress_train.iter_current_epoch % self.config_session.checkpoint_interval == 0:
+            if (not self._bounded_debug
+                    and self.progress_train.iter_current_epoch % self.config_session.checkpoint_interval == 0):
                 self._save_checkpoint()
-            self.print("training | epoch = {:0{}d}/{}\t"
-                       "iter = {:0{}d}/{}\t"
-                       "loss = {:.5f}".format(self.progress_train.epoch + 1,
-                                              int(np.ceil(np.log10(self.config_session.num_epochs))),
-                                              self.config_session.num_epochs,
-                                              self.progress_train.iter_current_epoch,
-                                              int(np.ceil(np.log10(len(self.dataloader_train)))),
-                                              len(self.dataloader_train),
-                                              self.value_logger_train.current_values["loss"]))
+            self._report_batch_progress("training", self.progress_train, self.value_logger_train,
+                                        len(self.dataloader_train))
 
         # The last mini-batch checkpoint can still contain a partial window. On
         # recovery the exhausted loader leads back here to apply that update once.
         if self._accumulated_batches:
-            self._finish_accumulation()
+            self._finish_accumulation(self._batch_location(offset=0))
         self._write_epoch_metrics(self.value_logger_train, "training", self.progress_train.epoch + 1)
         self.progress_train.increment_epoch()
 
     def do_one_validation_epoch(self, valid_dataset_name: str) -> None:
-        for (ind, mini_batch) in enumerate(self._dataloader_iterator(self.dataloader_valid_dict[valid_dataset_name])):
+        loader = self.dataloader_valid_dict[valid_dataset_name]
+        progress = self.progress_valid_dict[valid_dataset_name]
+        logger = self.value_logger_valid_dict[valid_dataset_name]
+        for mini_batch in self._limit_debug_batches(self._dataloader_iterator(loader)):
             self.do_one_validation_iteration(mini_batch, valid_dataset_name)
-            if (self.progress_valid_dict[valid_dataset_name].iter_current_epoch
-                    % self.config_session.checkpoint_interval == 0):
+            if not self._bounded_debug and progress.iter_current_epoch % self.config_session.checkpoint_interval == 0:
                 self._save_checkpoint()
+            self._report_batch_progress(f"validation-{valid_dataset_name}", progress, logger, len(loader))
 
-            self.print("validation-{} | epoch = {:0{}d}/{}\t"
-                       "iter = {:0{}d}/{}\t"
-                       "loss = {:.5f}".format(valid_dataset_name,
-                                              self.progress_valid_dict[valid_dataset_name].epoch + 1,
-                                              int(np.ceil(np.log10(self.config_session.num_epochs))),
-                                              self.config_session.num_epochs,
-                                              self.progress_valid_dict[valid_dataset_name].iter_current_epoch,
-                                              int(np.ceil(
-                                                  np.log10(len(self.dataloader_valid_dict[valid_dataset_name])))),
-                                              len(self.dataloader_valid_dict[valid_dataset_name]),
-                                              self.value_logger_valid_dict[valid_dataset_name].current_values["loss"]))
+        self._write_epoch_metrics(logger, f"validation-{valid_dataset_name}", progress.epoch + 1)
+        progress.increment_epoch()
 
-        self._write_epoch_metrics(self.value_logger_valid_dict[valid_dataset_name],
-                                  "validation-{}".format(valid_dataset_name),
-                                  self.progress_valid_dict[valid_dataset_name].epoch + 1)
-        self.progress_valid_dict[valid_dataset_name].increment_epoch()
+    def _run_bounded_debug(self):
+        self.value_logger_train.reset_epoch()
+        self.do_one_training_epoch()
+        if self.config_session.debug.overfit_batches is None:
+            self._phase = "validation"
+            for index, name in enumerate(self.datasets_valid_dict.names):
+                self._validation_index = index
+                self.value_logger_valid_dict[name].reset_epoch()
+                self.do_one_validation_epoch(name)
+            if self.config_session.scheduler_interval == "epoch":
+                self._step_scheduler(self.progress_train.epoch)
+            self._phase = "training"
+            self._validation_index = 0
 
     def train(self):
+        with self._debug_execution():
+            if self._bounded_debug:
+                try:
+                    self._run_bounded_debug()
+                finally:
+                    self.writer.close()
+            else:
+                self._run_checkpointed_training()
+
+    def _run_checkpointed_training(self):
         # Preserve the initialized state too, so an interrupted first epoch can restart.
         if not os.path.exists(os.path.join(self.run_dir, "states", SAVED_CHECKPOINT_NAME)):
             self._save_checkpoint()

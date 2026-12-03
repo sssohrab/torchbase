@@ -82,6 +82,7 @@ class TrainingConfigSessionDictUnitTest(unittest.TestCase):
         self.assertIsNone(config.scheduler_interval)
         self.assertIsNone(config.scheduler_monitor)
         self.assertEqual(config.accumulation_steps, 1)
+        self.assertIsNone(config.debug)
 
     def test_nested_parameters_and_export_are_independent(self):
         self.base["loss_function_params"] = {"weights": [1.0, 2.0], "options": {"reduction": "mean"}}
@@ -145,6 +146,20 @@ class TrainingConfigSessionDictUnitTest(unittest.TestCase):
         for value in (None, [], "config", 1):
             with self.subTest(value=value), self.assertRaises(TypeError):
                 TrainingConfigSessionDict(value)
+
+    def test_debug_options_validate_and_round_trip(self):
+        debug = {"seed": 7, "deterministic": True, "max_batches": 3}
+        config = TrainingConfigSessionDict({**self.base, "debug": debug})
+        self.assertEqual(debug, {"seed": 7, "deterministic": True, "max_batches": 3})
+        debug["seed"] = 8
+        saved = json.loads(json.dumps(config.to_dict()))
+        self.assertEqual(saved["debug"]["seed"], 7)
+        self.assertEqual(TrainingConfigSessionDict(saved).to_dict(), saved)
+        for value in (False, {"deterministic": 1}, {"check_outputs": "true"}, {"seed": -1}, {"seed": True},
+                      {"seed": 2**32}, {"max_batches": 0}, {"overfit_batches": True}, {"max_batches": 1.5},
+                      {"max_batches": 1, "overfit_batches": 2}, {"unknown": True}):
+            with self.subTest(debug=value), self.assertRaisesRegex(ValueError, "debug"):
+                TrainingConfigSessionDict({**self.base, "debug": value})
 
     def test_scheduler_monitor_is_validated_and_copied(self):
         monitor = {"dataset": "valid", "metric": "loss", "aggregation": "batch_mean"}
