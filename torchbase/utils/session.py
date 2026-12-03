@@ -1,7 +1,10 @@
 from dataclasses import dataclass, fields, field, asdict, MISSING
 from copy import deepcopy
 import math
+from sys import float_info
 from typing import Dict, Tuple
+
+from torchbase.utils.debug import DebugOptions
 
 import torch
 import numpy as np
@@ -105,6 +108,11 @@ class TrainingConfigSessionDict:
     dataloader_num_workers: int = 0
     checkpoint_interval: int = 100
     loss_function_params: None | dict = None
+    max_grad_norm: int | float | None = None
+    scheduler_interval: str | None = None
+    scheduler_monitor: dict[str, str] | None = None
+    accumulation_steps: int = 1
+    debug: DebugOptions | None = None
 
     def __init__(self, config: dict):
         if not isinstance(config, dict):
@@ -119,11 +127,14 @@ class TrainingConfigSessionDict:
             raise ValueError("Missing required session config fields: {}".format(", ".join(missing)))
         for field_info in fields(self):
             setattr(self, field_info.name, config.get(field_info.name, field_info.default))
+        self.debug = DebugOptions.from_dict(self.debug)
         invalid = self._invalid_fields()
         if invalid:
             raise ValueError("Invalid session config fields: {}".format(", ".join(invalid)))
         if self.loss_function_params is not None:
             self.loss_function_params = _copy_config(self.loss_function_params)
+        if self.scheduler_monitor is not None:
+            self.scheduler_monitor = self.scheduler_monitor.copy()
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -132,6 +143,10 @@ class TrainingConfigSessionDict:
         return not self._invalid_fields()
 
     def _invalid_fields(self) -> list[str]:
+        max_grad_norm = self.max_grad_norm
+        interval = self.scheduler_interval
+        monitor = self.scheduler_monitor
+        interval_valid = interval is None or isinstance(interval, str) and interval in ("update", "epoch")
         checks = {
             "device_name": isinstance(self.device_name, str) and bool(self.device_name),
             "num_epochs": type(self.num_epochs) is int and self.num_epochs > 0,
@@ -143,6 +158,16 @@ class TrainingConfigSessionDict:
             "dataloader_num_workers": type(self.dataloader_num_workers) is int and self.dataloader_num_workers >= 0,
             "checkpoint_interval": type(self.checkpoint_interval) is int and self.checkpoint_interval > 0,
             "loss_function_params": self.loss_function_params is None or isinstance(self.loss_function_params, dict),
+            "max_grad_norm": max_grad_norm is None or (
+                type(max_grad_norm) in (int, float) and 0 < max_grad_norm <= float_info.max),
+            "scheduler_interval": interval_valid,
+            "scheduler_monitor": monitor is None or (
+                interval_valid and interval == "epoch" and isinstance(monitor, dict)
+                and monitor.keys() == {"dataset", "metric", "aggregation"}
+                and all(isinstance(value, str) and value for value in monitor.values())
+                and monitor["aggregation"] in ("batch_mean", "epoch")),
+            "accumulation_steps": type(self.accumulation_steps) is int and self.accumulation_steps > 0,
+            "debug": self.debug is None or isinstance(self.debug, DebugOptions),
         }
         return [name for name, valid in checks.items() if not valid]
 

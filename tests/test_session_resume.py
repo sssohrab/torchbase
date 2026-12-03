@@ -113,6 +113,74 @@ class SelectionSession(ResumeSession):
         self.value_logger_valid_dict[name].average_of_epoch["loss"] = losses[name][self.progress_train.epoch - 1]
 
 
+class ClippingSession(ResumeSession):
+    def init_network(self):
+        layer = torch.nn.Linear(1, 1)
+        torch.nn.init.zeros_(layer.weight)
+        torch.nn.init.zeros_(layer.bias)
+        return torch.nn.Sequential(layer)
+
+    def init_optimizer(self):
+        layer = self.network[0]
+        return torch.optim.SGD([{"params": [layer.weight]}, {"params": [layer.bias]}], lr=1.0)
+
+    def forward_pass(self, mini_batch):
+        return {"output": self.network(mini_batch["inputs"])}
+
+    def loss_function(self, *, output):
+        return 4 * output.mean()
+
+
+class ScheduledSession(ResumeSession):
+    def init_optimizer(self):
+        layer = self.network[0]
+        return torch.optim.Adam([{"params": [layer.weight], "lr": 0.01}, {"params": [layer.bias], "lr": 0.02}])
+
+    def init_scheduler(self):
+        kind = self.config_data["scheduler"]
+        if kind == "update":
+            return torch.optim.lr_scheduler.LinearLR(self.optimizer, start_factor=0.5, total_iters=3)
+        if kind == "epoch":
+            return torch.optim.lr_scheduler.StepLR(self.optimizer, step_size=1, gamma=0.5)
+        return torch.optim.lr_scheduler.ReduceLROnPlateau(self.optimizer, patience=0, factor=0.5)
+
+    def do_one_validation_epoch(self, name):
+        super().do_one_validation_epoch(name)
+        # The demo loss worsens, while the first dataset's loss improves.
+        epoch = self.progress_valid_dict[name].epoch
+        self.value_logger_valid_dict[name].average_of_epoch["loss"] = float(epoch if name == "demo" else 4 - epoch)
+
+
+class AccumulationSession(ResumeSession):
+    def init_datasets(self):
+        inputs = torch.arange(26).reshape(13, 2) / 16
+        dataset = Dataset.from_dict({"inputs": inputs, "target": inputs.sum(1, keepdim=True)})
+        dataset.set_format("torch", dtype=torch.float64)
+        return dataset, ValidationDatasetsDict((dataset,), (False,), ("valid",))
+
+    def init_dataloaders(self):
+        def loader(dataset):
+            return StatefulDataLoader(dataset, batch_size=self.config_session.mini_batch_size, shuffle=False,
+                                      generator=torch.Generator().manual_seed(42))
+
+        return loader(self.dataset_train), {"valid": loader(self.datasets_valid_dict.datasets[0])}
+
+    def init_network(self):
+        network = torch.nn.Sequential(torch.nn.Linear(2, 1, dtype=torch.float64))
+        network.register_parameter("unused", torch.nn.Parameter(torch.ones(1, dtype=torch.float64)))
+        return network
+
+    def init_optimizer(self):
+        return torch.optim.SGD(self.network.parameters(), lr=0.05, momentum=0.7, weight_decay=0.01)
+
+    def init_scheduler(self):
+        if self.config_session.scheduler_interval is not None:
+            return torch.optim.lr_scheduler.StepLR(self.optimizer, step_size=1, gamma=0.8)
+
+    def forward_pass(self, mini_batch):
+        return {"output": self.network(mini_batch["inputs"]), "target": mini_batch["target"]}
+
+
 class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
     def setUp(self):
         self.addCleanup(RandomnessGeneratorStates().apply)
@@ -127,10 +195,13 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
         random.seed(42)
 
     def make_session(self, *, epochs=3, source=None, fresh=True, tag="run", session_class=ResumeSession,
-                     interval=100, workers=0, data=None, batch_size=3):
+                     interval=100, workers=0, data=None, batch_size=3, max_grad_norm=None,
+                     scheduler_interval=None, scheduler_monitor=None, accumulation_steps=1):
         config = ResumeSession.get_config(epochs)
         config["session"].update(checkpoint_interval=interval, dataloader_num_workers=workers,
-                                  mini_batch_size=batch_size)
+                                  mini_batch_size=batch_size, max_grad_norm=max_grad_norm,
+                                  scheduler_interval=scheduler_interval, scheduler_monitor=scheduler_monitor,
+                                  accumulation_steps=accumulation_steps)
         config["data"] = data or {}
         session = session_class(
             config=config, runs_parent_dir=self.storage.name,
@@ -155,7 +226,11 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
         return self.make_session(epochs=epochs, source=Path(session.run_dir).name, fresh=False,
                                  session_class=type(session), interval=session.config_session.checkpoint_interval,
                                  workers=session.config_session.dataloader_num_workers, data=session.config_data,
-                                 batch_size=session.config_session.mini_batch_size)
+                                 batch_size=session.config_session.mini_batch_size,
+                                 max_grad_norm=session.config_session.max_grad_norm,
+                                 scheduler_interval=session.config_session.scheduler_interval,
+                                 scheduler_monitor=session.config_session.scheduler_monitor,
+                                 accumulation_steps=session.config_session.accumulation_steps)
 
     def assert_nested_equal(self, actual, expected):
         if isinstance(expected, torch.Tensor):
@@ -188,6 +263,9 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
             self.assertIs(actual.value_logger_valid_dict[name].progress_manager, actual.progress_valid_dict[name])
         self.assert_nested_equal(actual.network.state_dict(), expected.network.state_dict())
         self.assert_nested_equal(actual.optimizer.state_dict(), expected.optimizer.state_dict())
+        self.assertEqual(actual.optimizer_updates, expected.optimizer_updates)
+        if expected.scheduler is not None:
+            self.assert_nested_equal(actual.scheduler.state_dict(), expected.scheduler.state_dict())
 
     def test_resume_restores_progress_loggers_model_and_optimizer(self):
         original = self.make_session(epochs=1)
@@ -357,21 +435,21 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
 
     def exercise_mid_epoch_recovery(self, *, phase="training", workers=0, epoch=0,
                                     fail_at=5, interval=2, after_save=False, session_class=ResumeSession,
-                                    interrupt_again=False):
-        data = {"size": 17, "valid_size": 17, "demo_size": 17}
+                                    interrupt_again=False, data=None, **session_settings):
+        data = {"size": 17, "valid_size": 17, "demo_size": 17, **(data or {})}
         if workers:
             data["worker_phase"] = phase
         tag = "{}-{}-{}-{}-{}-{}".format(phase, workers, epoch, fail_at, interval, after_save)
         self.seed()
         epochs = 2 if workers else 3
         expected = self.make_session(tag="expected-" + tag, data=data, workers=workers, interval=interval,
-                                     epochs=epochs, session_class=session_class)
+                                     epochs=epochs, session_class=session_class, **session_settings)
         expected.train()
         expected_rng = RandomnessGeneratorStates().to_dict()
 
         self.seed()
         original = self.make_session(tag="interrupted-" + tag, data=data, workers=workers, interval=interval,
-                                     epochs=epochs, session_class=session_class)
+                                     epochs=epochs, session_class=session_class, **session_settings)
         progress = original.progress_train if phase == "training" else original.progress_valid_dict[phase]
         active_phase = "training" if phase == "training" else "validation"
         active_index = 0 if phase in ("training", "valid") else 1
@@ -430,6 +508,255 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
         for phase in ("training", "valid", "demo"):
             with self.subTest(phase=phase):
                 self.exercise_mid_epoch_recovery(phase=phase)
+
+    def test_mid_epoch_training_with_gradient_clipping_resumes_exactly(self):
+        self.exercise_mid_epoch_recovery(max_grad_norm=0.25)
+
+    def test_accumulation_matches_large_batches_and_logs_unscaled_mini_batch_losses(self):
+        for steps, limit in ((1, None), (3, None), (5, None), (8, None), (3, 0.25)):
+            with self.subTest(steps=steps, limit=limit):
+                self.assert_accumulation_matches_reference(steps, limit)
+
+    def assert_accumulation_matches_reference(self, steps, limit):
+        session = self.make_session(epochs=2, session_class=AccumulationSession, accumulation_steps=steps,
+                                    max_grad_norm=limit, scheduler_interval="update" if limit is not None else None,
+                                    tag=f"accumulation-{steps}-{limit}")
+        reference = deepcopy(session.network)
+        optimizer = torch.optim.SGD(reference.parameters(), lr=0.05, momentum=0.7, weight_decay=0.01)
+        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.8) if limit is not None else None
+        data = session.dataset_train[:]
+        window_size = steps * session.config_session.mini_batch_size
+        losses, norms = [], []
+        updates = 0
+        for _ in range(2):
+            for start in range(0, len(session.dataset_train), window_size):
+                window = slice(start, start + window_size)
+                optimizer.zero_grad()
+                errors = (reference(data["inputs"][window]) - data["target"][window]).square()
+                losses.extend(chunk.mean().item() for chunk in errors.split(session.config_session.mini_batch_size))
+                errors.mean().backward()
+                if limit is not None:
+                    norms.append(torch.nn.utils.clip_grad_norm_(reference.parameters(), limit).item())
+                optimizer.step()
+                updates += 1
+                if scheduler is not None:
+                    scheduler.step()
+
+        with patch.object(session.writer, "add_scalar") as write:
+            session.train()
+        torch.testing.assert_close(session.network.state_dict(), reference.state_dict(), rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(session.optimizer.state_dict(), optimizer.state_dict(), rtol=1e-12, atol=1e-12)
+        self.assertEqual(session.optimizer_updates, updates)
+        self.assertEqual(session.progress_train.iter_total, 10)
+        self.assertIsNone(session.network.unused.grad)
+        if steps > 1:
+            self.assertTrue(all(parameter.grad is None for parameter in session.network.parameters()))
+        if scheduler is not None:
+            self.assertEqual(session.scheduler.state_dict(), scheduler.state_dict())
+        logged_losses = [value for tag, value, _ in (call.args for call in write.call_args_list)
+                         if tag == "training/loss/iterations"]
+        logged_norms = [float(value) for tag, value, _ in (call.args for call in write.call_args_list)
+                        if tag == "training/optimizer/grad_norm"]
+        for actual, expected in ((logged_losses, losses), (logged_norms, norms)):
+            torch.testing.assert_close(torch.tensor(actual, dtype=torch.float64),
+                                       torch.tensor(expected, dtype=torch.float64), rtol=1e-12, atol=1e-12)
+
+    def test_accumulation_resumes_inside_windows_and_around_updates_with_clipping_and_scheduling(self):
+        for phase, batch, interval, after_save in (("training", 1, 1, True), ("training", 2, 2, True),
+                                                   ("training", 4, 1, False), ("training", 4, 2, True),
+                                                   ("training", 6, 2, True), ("valid", 1, 1, True)):
+            with self.subTest(phase=phase, batch=batch, after_save=after_save):
+                self.exercise_mid_epoch_recovery(phase=phase, fail_at=batch, interval=interval, after_save=after_save,
+                                                 session_class=ScheduledSession, data={"scheduler": "update"},
+                                                 scheduler_interval="update", max_grad_norm=0.25, accumulation_steps=4)
+
+    def test_accumulation_checkpoint_preserves_missing_gradients_and_validates_state(self):
+        original = self.make_session(epochs=1, session_class=AccumulationSession, accumulation_steps=3, interval=1)
+        save = original._save_checkpoint
+
+        def stop_after_partial_save(**kwargs):
+            save(**kwargs)
+            if original.progress_train.iter_current_epoch == 1:
+                raise KeyboardInterrupt()
+
+        with patch.object(original, "_save_checkpoint", side_effect=stop_after_partial_save), \
+                self.assertRaises(KeyboardInterrupt):
+            original()
+
+        path = Path(original.run_dir, "states", SAVED_CHECKPOINT_NAME)
+        checkpoint = torch.load(path, weights_only=True)
+        window = checkpoint["accumulation"]
+        self.assertEqual((window["batches"], window["samples"], checkpoint["optimizer_updates"]), (1, 3, 0))
+        self.assertIsNone(window["gradients"][0])
+        resumed = self.resume(original, epochs=1)
+        self.assertIsNone(resumed.network.unused.grad)
+        for actual, expected in zip(resumed.network.parameters(), original.network.parameters()):
+            self.assert_nested_equal(actual.grad, expected.grad)
+        self.assertEqual((resumed._accumulated_batches, resumed._accumulated_samples), (1, 3))
+
+        fresh = self.make_session(epochs=1, session_class=AccumulationSession, accumulation_steps=2,
+                                  source=Path(original.run_dir).name, tag="accumulation-fresh")
+        self.assertTrue(all(parameter.grad is None for parameter in fresh.network.parameters()))
+        self.assertEqual((fresh._accumulated_batches, fresh._accumulated_samples, fresh.optimizer_updates), (0, 0, 0))
+
+        for bad_window, error in (({**window, "steps": 4}, "accumulation_steps"),
+                                  ({**window, "samples": 4}, "accumulation progress"),
+                                  ({**window, "gradients": [None]}, "gradients"),
+                                  ({**window, "gradients": [None, torch.zeros(1), window["gradients"][2]]},
+                                   "does not match")):
+            with self.subTest(error=error):
+                torch.save({**checkpoint, "accumulation": bad_window}, path)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.resume(original, epochs=1)
+        del checkpoint["accumulation"]
+        torch.save(checkpoint, path)
+        with self.assertRaisesRegex(ValueError, "accumulation_steps"):
+            self.resume(original, epochs=1)
+
+    @staticmethod
+    def learning_rate_events(writer):
+        return [(tag, float(rate), step) for tag, rate, step in (call.args for call in writer.call_args_list)
+                if tag.startswith("training/optimizer/lr_group_")]
+
+    def make_scheduled_session(self, kind, tag):
+        monitor = {"dataset": "demo", "metric": "loss", "aggregation": "batch_mean"} if kind == "plateau" else None
+        return self.make_session(tag=tag, session_class=ScheduledSession, data={"scheduler": kind},
+                                 scheduler_interval="update" if kind == "update" else "epoch",
+                                 scheduler_monitor=monitor, interval=1, max_grad_norm=0.25)
+
+    def test_schedulers_resume_at_update_and_epoch_boundaries(self):
+        for kind in ("update", "epoch", "plateau"):
+            self.seed()
+            expected = self.make_scheduled_session(kind, f"{kind}-uninterrupted")
+            with patch.object(expected.writer, "add_scalar") as write:
+                expected.train()
+            expected_rates = self.learning_rate_events(write)
+            self.assertEqual(expected.optimizer_updates, 9)
+            group_zero = [rate for name, rate, _ in expected_rates if name.endswith("_0")]
+            reference_rates = {
+                "update": [0.01 * 2 / 3, 0.01 * 5 / 6, *([0.01] * 7)],
+                "epoch": [0.005, 0.0025, 0.00125],
+                "plateau": [0.01, 0.005, 0.0025],
+            }
+            torch.testing.assert_close(torch.tensor(group_zero), torch.tensor(reference_rates[kind]))
+            for tag, rate, step in expected_rates[::2]:
+                self.assertIn((tag.removesuffix("0") + "1", rate * 2, step), expected_rates)
+
+            for boundary in ("before_step", "after_step", "after_save"):
+                with self.subTest(kind=kind, boundary=boundary):
+                    self.assert_scheduled_recovery(kind, boundary, expected, expected_rates)
+
+    def assert_scheduled_recovery(self, kind, boundary, expected, expected_rates):
+        self.seed()
+        original = self.make_scheduled_session(kind, f"{kind}-{boundary}")
+        step_scheduler, save_checkpoint = original._step_scheduler, original._save_checkpoint
+
+        def stop_at_step(step):
+            if step == 2 and boundary == "before_step":
+                raise KeyboardInterrupt()
+            step_scheduler(step)
+            if step == 2 and boundary == "after_step":
+                raise KeyboardInterrupt()
+
+        def stop_at_save(**kwargs):
+            save_checkpoint(**kwargs)
+            at_boundary = (original.optimizer_updates == 2 if kind == "update" else
+                           original._phase == "training" and original.progress_train.epoch == 2)
+            if boundary == "after_save" and at_boundary:
+                raise KeyboardInterrupt()
+
+        with patch.object(original, "_step_scheduler", side_effect=stop_at_step), \
+                patch.object(original, "_save_checkpoint", side_effect=stop_at_save), \
+                patch.object(original.writer, "add_scalar") as before, self.assertRaises(KeyboardInterrupt):
+            original()
+
+        resumed = self.resume(original)
+        saved_steps = 2 if boundary == "after_save" else 1
+        self.assertEqual(resumed.scheduler.last_epoch, saved_steps)
+        with patch.object(resumed.writer, "add_scalar") as after:
+            resumed.train()
+        committed_rates = [event for event in self.learning_rate_events(before) if event[-1] <= saved_steps]
+        self.assertEqual(committed_rates + self.learning_rate_events(after), expected_rates)
+        self.assert_states_equal(resumed, expected)
+
+    def test_scheduler_settings_and_monitor_are_validated(self):
+        loss = {"dataset": "demo", "metric": "loss", "aggregation": "batch_mean"}
+        cases = [
+            (ResumeSession, None, "epoch", None, "init_scheduler"),
+            (ScheduledSession, "epoch", None, None, "scheduler_interval"),
+            (ScheduledSession, "plateau", "update", None, "scheduler_monitor"),
+            (ScheduledSession, "epoch", "epoch", loss, "ReduceLROnPlateau"),
+            (ScheduledSession, "plateau", "epoch", {**loss, "dataset": "missing"}, "unknown validation dataset"),
+            (ScheduledSession, "plateau", "epoch", {**loss, "aggregation": "epoch"}, "unavailable"),
+        ]
+        for index, (session_class, kind, interval, monitor, error) in enumerate(cases):
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, error):
+                self.make_session(tag=f"scheduler-invalid-{index}", session_class=session_class,
+                                  data={"scheduler": kind}, scheduler_interval=interval, scheduler_monitor=monitor)
+
+    def test_resume_rejects_changed_scheduler_cadence_and_missing_scheduler_state(self):
+        original = self.make_scheduled_session("epoch", "scheduler-mismatch")
+        original.train()
+        source = Path(original.run_dir).name
+        with self.assertRaisesRegex(ValueError, "scheduler type, settings or state"):
+            self.make_session(source=source, fresh=False, session_class=ScheduledSession,
+                              data=original.config_data, scheduler_interval="update")
+        checkpoint = Path(original.run_dir, "states", SAVED_CHECKPOINT_NAME)
+        state = torch.load(checkpoint, weights_only=True)
+        torch.save({**state, "scheduler": {**state["scheduler"], "state": {}}}, checkpoint)
+        with self.assertRaisesRegex(ValueError, "scheduler type, settings or state"):
+            self.resume(original)
+        del state["scheduler"]
+        torch.save(state, checkpoint)
+        with self.assertRaisesRegex(ValueError, "required scheduling state"):
+            self.resume(original)
+
+    def test_legacy_checkpoint_can_resume_without_a_scheduler(self):
+        original = self.make_session(tag="no-scheduler", epochs=1)
+        with patch.object(original.writer, "add_scalar") as write:
+            original.train()
+        self.assertEqual(self.learning_rate_events(write), [])
+        checkpoint = Path(original.run_dir, "states", SAVED_CHECKPOINT_NAME)
+        state = torch.load(checkpoint, weights_only=True)
+        del state["scheduler"], state["optimizer_updates"]
+        torch.save(state, checkpoint)
+        resumed = self.resume(original)
+        self.assertIsNone(resumed.scheduler)
+        self.assert_states_equal(resumed, original)
+
+    def test_gradient_clipping_controls_the_parameter_update_and_logs_the_raw_norm(self):
+        # The weight and bias gradients are 3 and 4, so the global norm is 5 across both groups.
+        batch = {"inputs": torch.tensor([[0.75]])}
+        for limit, expected in ((None, (-3.0, -4.0)), (6, (-3.0, -4.0)), (2.5, (-1.5, -2.0))):
+            with self.subTest(limit=limit):
+                session = self.make_session(session_class=ClippingSession, tag="clipping-{}".format(limit),
+                                            max_grad_norm=limit)
+                with patch.object(session.writer, "add_scalar") as write:
+                    session.do_one_training_iteration(batch)
+                layer = session.network[0]
+                torch.testing.assert_close(layer.weight, torch.tensor([[expected[0]]]))
+                torch.testing.assert_close(layer.bias, torch.tensor([expected[1]]))
+                norm_events = [(float(call.args[1]), call.args[2]) for call in write.call_args_list
+                               if call.args[0] == "training/optimizer/grad_norm"]
+                self.assertEqual(norm_events, [] if limit is None else [(5.0, 1)])
+
+    def test_gradient_clipping_rejects_nonfinite_gradients_before_updating(self):
+        batch = {"inputs": torch.tensor([[0.75]])}
+        for value in (float("nan"), float("inf")):
+            with self.subTest(value=value):
+                session = self.make_session(session_class=ClippingSession, tag="nonfinite-{}".format(value),
+                                            max_grad_norm=1.0)
+                weight = session.network[0].weight
+                with weight.register_hook(lambda grad: torch.full_like(grad, value)), \
+                        patch.object(session.optimizer, "step", wraps=session.optimizer.step) as step, \
+                        patch.object(session.writer, "add_scalar") as write:
+                    with self.assertRaisesRegex(RuntimeError, "non-finite"):
+                        session.do_one_training_iteration(batch)
+                step.assert_not_called()
+                write.assert_not_called()
+                self.assertEqual(session.optimizer_updates, 0)
+                self.assertEqual(session.progress_train.iter_total, 0)
+                torch.testing.assert_close(weight, torch.zeros_like(weight))
 
     def test_later_epoch_resumes_without_resetting_epoch_averages(self):
         self.exercise_mid_epoch_recovery(epoch=1)

@@ -78,6 +78,11 @@ class TrainingConfigSessionDictUnitTest(unittest.TestCase):
         self.assertEqual(config.dataloader_num_workers, 0)
         self.assertEqual(config.checkpoint_interval, 100)
         self.assertIsNone(config.loss_function_params)
+        self.assertIsNone(config.max_grad_norm)
+        self.assertIsNone(config.scheduler_interval)
+        self.assertIsNone(config.scheduler_monitor)
+        self.assertEqual(config.accumulation_steps, 1)
+        self.assertIsNone(config.debug)
 
     def test_nested_parameters_and_export_are_independent(self):
         self.base["loss_function_params"] = {"weights": [1.0, 2.0], "options": {"reduction": "mean"}}
@@ -97,6 +102,8 @@ class TrainingConfigSessionDictUnitTest(unittest.TestCase):
     def test_json_round_trip_includes_every_field(self):
         config = TrainingConfigSessionDict({**self.base, "weight_decay": 0.1, "dataloader_num_workers": 2,
                                            "checkpoint_interval": 7,
+                                           "max_grad_norm": 0.5,
+                                           "accumulation_steps": 4,
                                            "loss_function_params": {"weights": [1.0, 2.0], "option": None}})
         saved = json.loads(json.dumps(config.to_dict()))
         self.assertEqual(TrainingConfigSessionDict(saved).to_dict(), config.to_dict())
@@ -127,6 +134,8 @@ class TrainingConfigSessionDictUnitTest(unittest.TestCase):
             "dataloader_num_workers": [None, -1, 1.5, True],
             "checkpoint_interval": [None, 0, -1, 1.5, True],
             "loss_function_params": [1, [], "mean"],
+            "max_grad_norm": [0, -0.5, True, "1", float("nan"), float("inf"), 10**400],
+            "accumulation_steps": [None, 0, -1, True, 2.0, "2"],
         }
         for key, values in invalid_values.items():
             for value in values:
@@ -137,6 +146,38 @@ class TrainingConfigSessionDictUnitTest(unittest.TestCase):
         for value in (None, [], "config", 1):
             with self.subTest(value=value), self.assertRaises(TypeError):
                 TrainingConfigSessionDict(value)
+
+    def test_debug_options_validate_and_round_trip(self):
+        debug = {"seed": 7, "deterministic": True, "max_batches": 3}
+        config = TrainingConfigSessionDict({**self.base, "debug": debug})
+        self.assertEqual(debug, {"seed": 7, "deterministic": True, "max_batches": 3})
+        debug["seed"] = 8
+        saved = json.loads(json.dumps(config.to_dict()))
+        self.assertEqual(saved["debug"]["seed"], 7)
+        self.assertEqual(TrainingConfigSessionDict(saved).to_dict(), saved)
+        for value in (False, {"deterministic": 1}, {"check_outputs": "true"}, {"seed": -1}, {"seed": True},
+                      {"seed": 2**32}, {"max_batches": 0}, {"overfit_batches": True}, {"max_batches": 1.5},
+                      {"capture_failure": 1},
+                      {"max_batches": 1, "overfit_batches": 2}, {"unknown": True}):
+            with self.subTest(debug=value), self.assertRaisesRegex(ValueError, "debug"):
+                TrainingConfigSessionDict({**self.base, "debug": value})
+
+    def test_scheduler_monitor_is_validated_and_copied(self):
+        monitor = {"dataset": "valid", "metric": "loss", "aggregation": "batch_mean"}
+        config = TrainingConfigSessionDict({**self.base, "scheduler_interval": "epoch", "scheduler_monitor": monitor})
+        monitor["dataset"] = "changed"
+        saved = json.loads(json.dumps(config.to_dict()))
+        self.assertEqual(saved["scheduler_monitor"]["dataset"], "valid")
+        self.assertEqual(TrainingConfigSessionDict(saved).to_dict(), saved)
+
+        for value in ({}, [], {**monitor, "metric": ""}, {**monitor, "aggregation": "iterations"}):
+            with self.subTest(monitor=value), self.assertRaisesRegex(ValueError, "scheduler_monitor"):
+                TrainingConfigSessionDict({**self.base, "scheduler_interval": "epoch", "scheduler_monitor": value})
+        with self.assertRaisesRegex(ValueError, "scheduler_monitor"):
+            TrainingConfigSessionDict({**self.base, "scheduler_interval": "update", "scheduler_monitor": monitor})
+        for value in (True, "batch", []):
+            with self.subTest(interval=value), self.assertRaisesRegex(ValueError, "scheduler_interval"):
+                TrainingConfigSessionDict({**self.base, "scheduler_interval": value})
 
     def test_is_valid_after_editing_a_field(self):
         config = TrainingConfigSessionDict(self.base)

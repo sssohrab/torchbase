@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Add optional global L2 gradient-norm clipping before optimizer updates and log the pre-clipping norm to TensorBoard.
+- Add checkpointed PyTorch learning-rate schedulers with per-update or per-epoch stepping, explicit validation monitoring,
+  and TensorBoard learning rates for each optimizer parameter group.
+- Add sample-weighted gradient accumulation, including partial end-of-epoch updates and checkpoint recovery inside a window.
+- Add opt-in numerical checks, autograd anomaly detection, strict determinism, and isolated smoke and fixed-batch runs.
+- Add opt-in capture and replay of a failed training mini-batch from its pre-forward state.
+
 ## 0.2.0 - 2026-09-14
 
 - Demonstrate testing the experimental setup with a user-facing `unittest` suite
