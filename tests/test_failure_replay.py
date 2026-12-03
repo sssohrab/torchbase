@@ -64,6 +64,18 @@ class ReplaySession(ScheduledSession):
         return outputs
 
 
+class ExternalParameterSession(ReplaySession):
+    def init_optimizer(self):
+        self.offset = torch.nn.Parameter(torch.tensor(0.5))
+        optimizer = super().init_optimizer()
+        optimizer.add_param_group({"params": [self.offset], "lr": 0.01})
+        return optimizer
+
+    def forward_pass(self, batch):
+        outputs = super().forward_pass(batch)
+        return {**outputs, "output": outputs["output"] + self.offset}
+
+
 class FailureReplayTest(unittest.TestCase):
     def setUp(self):
         self.addCleanup(RandomnessGeneratorStates().apply)
@@ -71,12 +83,12 @@ class FailureReplayTest(unittest.TestCase):
         self.addCleanup(epoch_runs.cleanup)
         self.runs = Path(epoch_runs.name)
 
-    def make_session(self, *, capture=True, tag="capture", seed=None):
-        config = ReplaySession.get_config(num_epochs=1)
+    def make_session(self, *, capture=True, tag="capture", seed=None, session_class=ReplaySession):
+        config = session_class.get_config(num_epochs=1)
         config["session"].update(accumulation_steps=2, checkpoint_interval=1, scheduler_interval="update",
                                  debug={"capture_failure": capture, "seed": seed})
         config["data"] = {"scheduler": "update", "size": 14}
-        session = ReplaySession(config, runs_parent_dir=str(self.runs), tag_postfix=tag)
+        session = session_class(config, runs_parent_dir=str(self.runs), tag_postfix=tag)
         self.addCleanup(session.writer.close)
         return session
 
@@ -152,6 +164,26 @@ class FailureReplayTest(unittest.TestCase):
         self.assertEqual(actual.seen_batches, expected.seen_batches)
         self.assertEqual(RandomnessGeneratorStates().to_dict(), expected_rng)
         self.assertFalse(Path(actual.run_dir, "failures").exists())
+
+    def test_replay_restores_an_optimizer_only_parameter_and_its_pending_gradient(self):
+        original = self.make_session(session_class=ExternalParameterSession)
+        original.fault = "forward"
+        with self.assertLogs("torchbase.utils.failure"), self.assertRaisesRegex(RuntimeError, "injected forward failure"):
+            original()
+        artifact, = Path(original.run_dir, "failures").glob("*.pth")
+        self.assertNotEqual(original.offset.item(), 0.5)
+        self.assertIsNotNone(original.offset.grad)
+
+        with self.assertRaisesRegex(ValueError, "requires the session class"):
+            ReplaySession.replay_failure(artifact, runs_parent_dir=str(self.runs))
+
+        def prepare(session):
+            torch.testing.assert_close(session.offset, original.offset, atol=0, rtol=0)
+            torch.testing.assert_close(session.offset.grad, original.offset.grad, atol=0, rtol=0)
+            session.fault = "forward"
+
+        with self.assertRaisesRegex(RuntimeError, "injected forward failure"):
+            ExternalParameterSession.replay_failure(artifact, runs_parent_dir=str(self.runs), prepare=prepare)
 
     def test_artifact_write_failure_does_not_replace_the_training_exception(self):
         original = self.make_session()
