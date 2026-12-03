@@ -345,6 +345,33 @@ Both modes require `create_run_dir_afresh=True`. They log to a fresh `debug`-mar
 best-model writes. To start from production weights, pass the production run's `source_run_dir_tag`. Full debug runs
 without either limit use normal checkpointing and can resume in place.
 
+### Capturing and replaying a failed training batch
+
+Set `config["session"]["debug"]["capture_failure"] = True` to keep a snapshot before each training mini-batch's
+forward pass. If the iteration raises an exception, torchbase writes an artifact under `failures/` in that run
+and reports its path. The last recovery checkpoint remains available for normal resumption.
+
+Call `replay_failure()` on the training subclass you used for the run:
+
+```python
+MyTrainingSession.replay_failure("path/to/run/failures/training-<id>.pth", runs_parent_dir="replays")
+```
+
+Replay runs that one mini-batch in a fresh directory with the saved debug settings. It restores the collated batch,
+model parameters and buffers, optimizer and scheduler state, pending gradients, progress, and the RNG states from
+before the forward pass. The original seed describes the starting RNG sequence. A later failure can happen after
+many draws and in-place mutations, so the seed or the RNG state saved after the failure is insufficient to recreate it.
+
+Capture defaults to disabled. It serializes the batch and state into memory on every training mini-batch, which adds
+memory and processing overhead. A failure also incurs a disk write. Artifacts contain the actual batch and model
+state. Replay covers single-process CPU or CUDA sessions and requires the same session subclass, compatible code and
+data, and the same PyTorch version and device.
+Batch and state values must be compatible with PyTorch's `weights_only=True` loader, such as ordinary tensors and
+Python containers. Use `prepare(session)` to reinstall experiment-owned hooks, Python state, or custom RNG generators
+before replay. The replay boundary is the base training iteration after collation, including forward, loss, backward,
+and any update in that iteration. Loader failures, validation, final epoch flushes, and nondeterministic or external
+effects are outside this boundary.
+
 ### Resuming a run
 
 For various reasons, you may sometimes want to suspend the training process before it is finalized. `torchbase` provides

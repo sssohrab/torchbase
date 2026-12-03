@@ -6,6 +6,7 @@ from torchbase.utils.metrics import BaseMetricsClass, _keyword_arguments
 from torchbase.utils.logger import ProgressManager, ValuesLogger, LoggableParams
 from torchbase.utils.checkpoint import atomic_torch_save
 from torchbase.utils.debug import check_finite
+from torchbase.utils.failure import capture_training_failure, replay_training_failure
 
 import numpy as np
 import torch
@@ -42,6 +43,10 @@ class TrainingBaseSession(ABC):
                  tag_postfix: None | str = None):
 
         self.config_session, self.config_data, self.config_metrics, self.config_network = self.setup_configs(config)
+        debug = self.config_session.debug
+        if (debug is not None and debug.capture_failure
+                and torch.device(self.config_session.device_name).type not in ("cpu", "cuda")):
+            raise ValueError("Failure capture requires a CPU or CUDA session.")
         if self._bounded_debug:
             if not create_run_dir_afresh:
                 raise ValueError("A bounded debug run requires create_run_dir_afresh=True.")
@@ -71,6 +76,8 @@ class TrainingBaseSession(ABC):
         if create_run_dir_afresh and self.config_session.debug is not None:
             self.config_session.debug.seed_fresh_run()
         self.configure_states_dir_and_randomness_sources(self.run_dir, create_run_dir_afresh)
+        if self.config_session.debug is not None and self.config_session.debug.capture_failure:
+            self._failure_setup_rng = RandomnessGeneratorStates().to_dict()
         self.save_config_to_run_dir(create_run_dir_afresh)
 
         self.device = torch.device(self.config_session.device_name)  # TODO
@@ -250,20 +257,22 @@ class TrainingBaseSession(ABC):
             rng = RandomnessGeneratorStates.load(os.path.join(states_dir, SAVED_RNG_NAME))
             rng.apply()
 
-    def save_config_to_run_dir(self, create_run_dir_afresh: bool) -> None:
-        config = {
+    def _config_dict(self) -> dict:
+        return {
             "session": self.config_session.to_dict(),
             "data": self.config_data,
             "metrics": self.config_metrics,
             "network": self.config_network
         }
+
+    def save_config_to_run_dir(self, create_run_dir_afresh: bool) -> None:
         if create_run_dir_afresh:
             _postfix = ""
         else:
             _postfix = "_{}".format(generate_log_dir_tag(None))
 
         with open(os.path.join(self.run_dir, "config{}.json".format(_postfix)), "w") as file:
-            json.dump(config, file, indent=2)
+            json.dump(self._config_dict(), file, indent=2)
 
     @abstractmethod
     def init_datasets(self) -> Tuple[Dataset, ValidationDatasetsDict]:
@@ -362,6 +371,11 @@ class TrainingBaseSession(ABC):
         scheduler_type = type(self.scheduler)
         return {"type": f"{scheduler_type.__module__}.{scheduler_type.__qualname__}",
                 "interval": self.config_session.scheduler_interval, "monitor": self.config_session.scheduler_monitor}
+
+    def _optimizer_state(self) -> dict:
+        return {"optimizer": self.optimizer.state_dict(), "optimizer_updates": self.optimizer_updates,
+                "scheduler": (None if self.scheduler is None else
+                              {"settings": self._scheduler_settings(), "state": self.scheduler.state_dict()})}
 
     def _restore_scheduler(self, checkpoint: dict) -> None:
         if self.scheduler is None and "scheduler" not in checkpoint and "optimizer_updates" not in checkpoint:
@@ -554,10 +568,7 @@ class TrainingBaseSession(ABC):
             "validation_index": self._validation_index,
             "validation_names": list(self.datasets_valid_dict.names),
             "network": network_state,
-            "optimizer": self.optimizer.state_dict(),
-            "optimizer_updates": self.optimizer_updates,
-            "scheduler": (None if self.scheduler is None else
-                          {"settings": self._scheduler_settings(), "state": self.scheduler.state_dict()}),
+            **self._optimizer_state(),
             "progress_train": self.progress_train.state_dict(),
             "values_logger_train": self.value_logger_train.state_dict(),
             "dataloader_train": self._dataloader_state(self.dataloader_train, self.progress_train),
@@ -773,6 +784,20 @@ class TrainingBaseSession(ABC):
         self._accumulated_samples = 0
 
     def do_one_training_iteration(self, mini_batch: Dict[str, Any | torch.Tensor]) -> None:
+        debug = self.config_session.debug
+        if debug is not None and debug.capture_failure:
+            with capture_training_failure(self, mini_batch):
+                self._run_training_iteration(mini_batch)
+        else:
+            self._run_training_iteration(mini_batch)
+
+    @classmethod
+    def replay_failure(cls, artifact, *, runs_parent_dir: str | None = None,
+                       prepare: Callable[["TrainingBaseSession"], None] | None = None) -> None:
+        """Replay one saved training mini-batch in a fresh run of this subclass."""
+        replay_training_failure(cls, artifact, runs_parent_dir, prepare)
+
+    def _run_training_iteration(self, mini_batch: Dict[str, Any | torch.Tensor]) -> None:
         self.network.train()
         location = self._batch_location()
         debug = self.config_session.debug
