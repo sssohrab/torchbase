@@ -315,6 +315,10 @@ optimizer parameter. Resume with the same `accumulation_steps` and optimizer par
 
 ### Numerical debugging
 
+In a typical deep learning experiment, the loss can suddenly become `NaN` or infinite. To track down the cause, you
+may want to catch the first mini-batch with an invalid loss or gradient and see whether the problem recurs in a short
+run. `torchbase` provides a debug mode for these checks.
+
 Set `config["session"]["debug"] = {}` to check training and validation losses for NaN and infinity. Debug mode also
 checks parameters' gradient buffers after every backward pass, even inside a gradient accumulation window. Validation
 checks any gradients already present and runs its usual forward pass without calculating new gradients. Failures report
