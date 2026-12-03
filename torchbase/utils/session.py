@@ -109,6 +109,7 @@ class TrainingConfigSessionDict:
     max_grad_norm: int | float | None = None
     scheduler_interval: str | None = None
     scheduler_monitor: dict[str, str] | None = None
+    accumulation_steps: int = 1
 
     def __init__(self, config: dict):
         if not isinstance(config, dict):
@@ -161,6 +162,7 @@ class TrainingConfigSessionDict:
                 and monitor.keys() == {"dataset", "metric", "aggregation"}
                 and all(isinstance(value, str) and value for value in monitor.values())
                 and monitor["aggregation"] in ("batch_mean", "epoch")),
+            "accumulation_steps": type(self.accumulation_steps) is int and self.accumulation_steps > 0,
         }
         return [name for name, valid in checks.items() if not valid]
 
