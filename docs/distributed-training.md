@@ -42,9 +42,10 @@ Accelerate can wrap models, optimizers, schedulers and stateful loaders and prov
 ## Verification
 
 `python -m unittest tests.test_ddp_session` runs the actual session with two Gloo workers and compares model
-updates and validation to a deterministic single-process reference. It also exercises a rank-local NaN and
-CPU gradient scaling with an overflow on one rank. To run the same reference comparison with NCCL and native
-FP16 on a two-GPU node, use a CUDA-enabled Python environment and run:
+updates and validation to a deterministic single-process reference. It uses `torchrun` on Linux and a file-based
+rendezvous on macOS CI. It also exercises a rank-local NaN and CPU gradient scaling with an overflow on one rank.
+To run the same reference comparison with NCCL and native FP16 on a two-GPU node, use a CUDA-enabled Python
+environment and run:
 
 ```sh
 TORCHBASE_TEST_NCCL=1 python -m unittest tests.test_ddp_session.DistributedSessionTests.test_two_gpu_nccl_fp16_matches_reference

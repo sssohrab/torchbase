@@ -1,6 +1,7 @@
 """Exercise TrainingBaseSession through torchrun on two local workers."""
 
 import json
+from functools import partial
 import os
 from pathlib import Path
 import random
@@ -183,13 +184,16 @@ class DistributedSessionTests(unittest.TestCase):
         if coverage is not None and (collector := coverage.Coverage.current()) is not None:
             env["TORCHBASE_TEST_COVERAGE_CONFIG"] = collector.config.config_file or "-"
             env["COVERAGE_FILE"] = str(Path(collector.config.data_file).resolve())
-        return subprocess.run(
-            [sys.executable, "-m", "torch.distributed.run", "--rdzv-backend=c10d",
-             "--rdzv-endpoint=127.0.0.1:0", "--local-addr=127.0.0.1", "--nproc-per-node=2",
-             "-m", "tests.test_ddp_session", folder, mode, device],
-            env=env,
-            capture_output=True, text=True, timeout=110,
-        )
+        if sys.platform == "darwin" and device == "cpu":
+            # Use the same file-based Gloo rendezvous as the prototype on macOS runners.
+            command = [sys.executable, "-c",
+                       "import sys; from tests.test_ddp_session import spawn_local_gloo; "
+                       "spawn_local_gloo(*sys.argv[1:])", folder, mode]
+        else:
+            command = [sys.executable, "-m", "torch.distributed.run", "--rdzv-backend=c10d",
+                       "--rdzv-endpoint=127.0.0.1:0", "--local-addr=127.0.0.1", "--nproc-per-node=2",
+                       "-m", "tests.test_ddp_session", folder, mode, device]
+        return subprocess.run(command, env=env, capture_output=True, text=True, timeout=110)
 
     def test_launch_validation(self):
         class CustomLoaderSession(ParallelSession):
@@ -354,14 +358,30 @@ class DistributedSessionTests(unittest.TestCase):
             self.check_training(folder, 2, "cuda")
 
 
-if __name__ == "__main__":
+def run_worker(folder, mode, device):
     coverage_config = os.environ.get("TORCHBASE_TEST_COVERAGE_CONFIG")
     if coverage_config is None:
-        worker(*sys.argv[1:])
+        worker(folder, mode, device)
     else:
         from coverage import Coverage
 
         collector = Coverage(config_file=coverage_config if coverage_config != "-" else True, data_suffix=True)
         with collector.collect():
-            worker(*sys.argv[1:])
+            worker(folder, mode, device)
         collector.save()
+
+
+def _local_gloo_worker(rank, folder, mode):
+    os.environ.update({"WORLD_SIZE": "2", "LOCAL_WORLD_SIZE": "2", "RANK": str(rank), "LOCAL_RANK": str(rank)})
+    initialize_process_group = partial(dist.init_process_group, init_method=Path(folder, "gloo-store").as_uri(),
+                                       rank=rank, world_size=2)
+    with patch.object(dist, "init_process_group", initialize_process_group):
+        run_worker(folder, mode, "cpu")
+
+
+def spawn_local_gloo(folder, mode):
+    torch.multiprocessing.spawn(_local_gloo_worker, args=(folder, mode), nprocs=2)
+
+
+if __name__ == "__main__":
+    run_worker(*sys.argv[1:])
