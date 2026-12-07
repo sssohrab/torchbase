@@ -101,8 +101,7 @@ def capture_training_failure(session, batch):
 
 def _restore_iteration(session, state):
     session.network.load_state_dict(state["network"])
-    session._restore_scheduler(state)
-    session.optimizer.load_state_dict(state["optimizer"])
+    session._restore_optimizer_state(state)
 
     parameters = dict(session.network.named_parameters())
     buffers = dict(session.network.named_buffers())

@@ -112,6 +112,7 @@ class TrainingConfigSessionDict:
     scheduler_interval: str | None = None
     scheduler_monitor: dict[str, str] | None = None
     accumulation_steps: int = 1
+    precision: str = "full"
     debug: DebugOptions | None = None
 
     def __init__(self, config: dict):
@@ -167,6 +168,7 @@ class TrainingConfigSessionDict:
                 and all(isinstance(value, str) and value for value in monitor.values())
                 and monitor["aggregation"] in ("batch_mean", "epoch")),
             "accumulation_steps": type(self.accumulation_steps) is int and self.accumulation_steps > 0,
+            "precision": isinstance(self.precision, str) and self.precision in ("full", "fp16", "bf16"),
             "debug": self.debug is None or isinstance(self.debug, DebugOptions),
         }
         return [name for name, valid in checks.items() if not valid]
