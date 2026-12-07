@@ -92,7 +92,9 @@ python -m unittest tests.test_distributed_recovery
 TORCHBASE_TEST_NCCL=1 python -m unittest tests.test_distributed_recovery.DistributedRecoveryTests.test_two_gpu_fp16_recovery_inside_accumulation_window
 ```
 
-The two-GPU verification remains pending as part of [#56](https://github.com/sssohrab/torchbase/issues/56).
+The FP16 training comparison and mid-accumulation restart both passed on Baobab with two GeForce RTX 2080 Ti
+GPUs, PyTorch 2.9.0+cu128, CUDA 12.8, and NCCL 2.27.5. The end-to-end example and hardware failure-injection
+verification are tracked in [#56](https://github.com/sssohrab/torchbase/issues/56).
 
 `python -m unittest tests.test_distributed_prototype` launches two local Gloo workers. It checks that each rank can resume a stateful loader with the correct tail batch, restore RNG and pending gradients, and match a single-process update over the combined samples. It also checks a global F1 calculation over uneven validation partitions using the existing torchbase metric state. The test reconstructs models and loaders within each worker. Process restarts and failed multi-file saves are covered by the #55 implementation plan.
 
