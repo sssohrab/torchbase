@@ -199,6 +199,13 @@ class DistributedRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as baseline, tempfile.TemporaryDirectory() as interrupted:
             self.launch(baseline, "finish", "cuda")
             self.launch(interrupted, "window", "cuda")
+            generation = self.store(interrupted).read_generation()
+            failure = self.launch(interrupted, "write-error", "cuda", fail=True)
+            self.assertIn("injected rank-one checkpoint write failure", failure.stderr)
+            self.assertEqual(self.store(interrupted).read_generation(), generation)
+            lost = self.launch(interrupted, "lost-rank", "cuda", fail=True)
+            self.assertTrue(Path(interrupted, "lost-rank-after-write").exists(), lost.stderr)
+            self.assertEqual(self.store(interrupted).read_generation(), generation)
             self.launch(interrupted, "finish", "cuda")
             # Collective order can affect low floating-point bits on CUDA.
             expected = self.load(self.store(baseline).read_generation() / "shared.pth")
@@ -208,6 +215,10 @@ class DistributedRecoveryTests(unittest.TestCase):
             self.assertEqual(actual["best_model_epoch"], expected["best_model_epoch"])
             for name, tensor in actual["network"].items():
                 torch.testing.assert_close(tensor, expected["network"][name], rtol=1e-5, atol=1e-6)
+            for name, (loss, epoch) in actual["best_validation_loss_dict"].items():
+                reference_loss, reference_epoch = expected["best_validation_loss_dict"][name]
+                self.assertEqual(epoch, reference_epoch)
+                self.assertAlmostEqual(loss, reference_loss, delta=1e-6)
 
     def test_manifest_publication_failure_keeps_previous_generation(self):
         def populate(generation):

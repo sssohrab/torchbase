@@ -368,6 +368,10 @@ def run_worker(folder, mode, device):
         from tests.test_distributed_recovery import recovery_worker
 
         run = recovery_worker
+    elif mode.startswith("example-"):
+        from tests.test_examples import distributed_example_worker
+
+        run = distributed_example_worker
     coverage_config = os.environ.get("TORCHBASE_TEST_COVERAGE_CONFIG")
     if coverage_config is None:
         run(folder, mode, device)
