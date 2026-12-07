@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Version training checkpoints, validate resume settings, and preserve recovery from unversioned `v0.3.0` checkpoints.
+
 ## 0.3.0 - 2026-12-03
 
 - Add optional global L2 gradient-norm clipping before optimizer updates and log the pre-clipping norm to TensorBoard.
