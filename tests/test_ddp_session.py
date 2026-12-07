@@ -117,9 +117,20 @@ def worker(folder, mode, device):
     torch.set_num_threads(1)
     rank = int(os.environ["RANK"])
     torch.manual_seed(42 if rank == 0 else 999)
-    session = ParallelSession(config(device, accumulation=1 if mode == "overflow" else 2, fail=mode == "failure",
-                                     cpu_scaler=mode == "overflow"),
-                              runs_parent_dir=str(Path(folder, "runs")))
+    try:
+        session = ParallelSession(config(device, accumulation=1 if mode == "overflow" else 2, fail=mode == "failure",
+                                         cpu_scaler=mode == "overflow"),
+                                  runs_parent_dir=str(Path(folder, "runs")))
+    except (FileExistsError, RuntimeError) as error:
+        if mode != "setup-failure":
+            raise
+        if rank == 0:
+            assert isinstance(error, FileExistsError)
+        else:
+            assert "DDP rank 0 failed: FileExistsError" in str(error)
+        assert not dist.is_initialized()
+        return
+    assert mode != "setup-failure", "Both workers should fail if rank zero cannot create the runs directory"
     rank_rng = torch.get_rng_state().tolist()
     if mode == "failure":
         try:
@@ -132,6 +143,12 @@ def worker(folder, mode, device):
             raise AssertionError("Both workers should fail after rank one's NaN loss")
     else:
         session.train()
+        try:
+            session.train()
+        except RuntimeError as error:
+            assert "can only train once" in str(error)
+        else:
+            raise AssertionError("A closed distributed session cannot train again")
     assert not dist.is_initialized()
     with open(Path(folder, f"rank-{rank}.json"), "w") as file:
         json.dump({
@@ -175,6 +192,10 @@ class DistributedSessionTests(unittest.TestCase):
         )
 
     def test_launch_validation(self):
+        class CustomLoaderSession(ParallelSession):
+            def init_dataloaders(self):
+                raise AssertionError("Custom loaders must be rejected before setup")
+
         with patch.dict(os.environ, {"WORLD_SIZE": "2", "RANK": "1", "LOCAL_RANK": "1", "LOCAL_WORLD_SIZE": "2"},
                         clear=True):
             with self.assertRaisesRegex(ValueError, "distributed=True"):
@@ -195,11 +216,16 @@ class DistributedSessionTests(unittest.TestCase):
             debug_config["session"]["debug"] = {"max_batches": 1}
             with self.assertRaisesRegex(ValueError, "bounded debug"):
                 ParallelSession(debug_config)
+            with self.assertRaisesRegex(ValueError, "default init_dataloaders"):
+                CustomLoaderSession(config())
             with patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "1"}):
                 with self.assertRaisesRegex(ValueError, "single-node"):
                     DistributedRun.from_environment(True, torch.device("cpu"))
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(ValueError, "require torchrun"):
+                DistributedRun.from_environment(True, torch.device("cpu"))
+        with patch.dict(os.environ, {"WORLD_SIZE": "not-a-number"}):
+            with self.assertRaisesRegex(ValueError, "WORLD_SIZE must be an integer"):
                 DistributedRun.from_environment(True, torch.device("cpu"))
 
     def test_custom_epoch_metric_without_merge_is_rejected(self):
@@ -310,6 +336,15 @@ class DistributedSessionTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("DDP rank 1 failed during training", result.stderr)
             self.assertIn("DDP rank 0 failed during training", result.stderr)
+
+    @unittest.skipUnless(GLOO_AVAILABLE, "requires Gloo")
+    def test_rank_zero_setup_failure_reaches_both_workers_and_closes_group(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "runs").write_text("The run directory cannot be created here.")
+            result = self.launch(folder, "setup-failure")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("DDP rank 0 failed during setup", result.stderr)
+            self.assertIn("DDP rank 1 failed during setup", result.stderr)
 
     @unittest.skipUnless(NCCL_TEST, "requires two CUDA GPUs, NCCL and TORCHBASE_TEST_NCCL=1")
     def test_two_gpu_nccl_fp16_matches_reference(self):
