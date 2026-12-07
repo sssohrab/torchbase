@@ -396,6 +396,33 @@ took median times of 0.384 s with reporting off and 0.377 s with it on. The obse
 checkpoint and metric costs were 0.099 ms and 0.022 ms per batch, respectively, for this model.
 Pass `--device cuda:0` with a CUDA-enabled PyTorch environment to measure the effect of reporting on a GPU run.
 
+#### GPU activity and short traces
+
+Set `config["session"]["gpu_utilization_interval"] = 40` to sample NVIDIA GPU activity every 40 training
+mini-batches. Install the optional `nvidia-ml-py` package in the training environment. Torchbase matches the CUDA
+device by UUID so remapping devices with `CUDA_VISIBLE_DEVICES` preserves the match. The TensorBoard tags
+`training/performance/cuda/utilization_percent` and `training/performance/cuda/utilization_available` report the
+reading and its availability. When a reading is unavailable, the availability tag is 0 and the percent tag is
+omitted. MIG and non-NVIDIA devices are unsupported. [NVIDIA NVML device queries](https://docs.nvidia.com/deploy/nvml-api/group__nvmlDeviceQueries.html)
+
+Utilization measures how often kernels are active over the driver's sampling period. It can include other processes
+on the same device and does not measure how much of the GPU's peak compute capacity the run uses. In DDP, the
+metrics and trace describe rank zero.
+
+For a closer look, set `config["session"]["training_profile"] = {"start_batch": 10, "num_batches": 4}`.
+The start is one-based across training epochs. Torchbase captures up to 20 requested batches in one epoch,
+including CPU activity and CUDA activity where supported. A trace labels data waits, the training iteration,
+and checkpoint writes. The first data fetch of an epoch happens before profiling so dataloader workers start
+outside the trace.
+
+Open `profiles/training.json` in a Chrome trace viewer such as Perfetto to inspect the events. The trace lives
+in the run directory and a new capture replaces the previous file. On resume, the requested window uses the
+restored batch count. Both options default to `None` and can be changed when resuming. [PyTorch profiler](https://docs.pytorch.org/docs/stable/profiler.html)
+
+Use the benchmark above with `--instrumentation profile` to measure a short trace, or with
+`--device cuda --instrumentation utilization` in a CUDA-enabled environment with NVML available. Trace overhead
+depends on the operations recorded and the length of the window.
+
 ### Numerical debugging
 
 In a typical deep learning experiment, the loss can suddenly become `NaN` or infinite. To track down the cause, you

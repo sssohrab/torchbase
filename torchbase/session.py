@@ -5,6 +5,7 @@ from torchbase.utils.data import ValidationDatasetsDict
 from torchbase.utils.metrics import BaseMetricsClass, EpochMetric, _keyword_arguments
 from torchbase.utils.logger import ProgressManager, ValuesLogger, LoggableParams
 from torchbase.utils.performance import TrainingPerformance
+from torchbase.utils.profiling import GPUUtilization, TrainingProfiler
 from torchbase.utils.checkpoint import (DISTRIBUTED_CHECKPOINT_NAME, TRAINING_CHECKPOINT_VERSION,
                                         DistributedCheckpointStore, atomic_torch_save, validate_training_checkpoint)
 from torchbase.utils.debug import check_finite
@@ -21,7 +22,7 @@ from torch.utils.data import Dataset as TorchDataset, DistributedSampler, Subset
 from datasets import Dataset
 
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from itertools import islice
 from time import perf_counter
@@ -167,6 +168,7 @@ class TrainingBaseSession(ABC):
         self._validation_round = 0
         self._pending_loader_states = {}
         self._training_performance = None
+        self._gpu_utilization = self._training_profiler = None
         self.load_network_and_optimizer_states_if_relevant(source_run_dir_tag, create_run_dir_afresh)
 
         self.writer = SummaryWriter(log_dir=self.run_dir) if self._is_primary else SilentWriter(self.run_dir)
@@ -259,7 +261,8 @@ class TrainingBaseSession(ABC):
         distributed = self._distributed
         validation = self.datasets_valid_dict
         session_settings = self.config_session.to_dict()
-        del session_settings["device_name"], session_settings["performance_interval"]
+        for field in ("device_name", "performance_interval", "gpu_utilization_interval", "training_profile"):
+            del session_settings[field]
         if any(other != session_settings for other in distributed.collect(session_settings)):
             raise ValueError("Distributed session settings must match across ranks.")
         settings = (len(self.dataset_train), tuple(zip(validation.names, validation.only_for_demo,
@@ -570,7 +573,8 @@ class TrainingBaseSession(ABC):
         }
         if self._distributed is not None:
             session_settings = config.to_dict()
-            for field in ("device_name", "num_epochs", "checkpoint_interval", "performance_interval"):
+            for field in ("device_name", "num_epochs", "checkpoint_interval", "performance_interval",
+                          "gpu_utilization_interval", "training_profile"):
                 del session_settings[field]
             settings.update(world_size=self._distributed.world_size, device=self.device.type,
                             config=json.loads(json.dumps({"session": session_settings, "data": self.config_data,
@@ -1259,20 +1263,31 @@ class TrainingBaseSession(ABC):
             self._run_training_epoch()
         finally:
             self._training_performance = None
+            if self._training_profiler is not None:
+                self._training_profiler.finish(publish=False)
 
     def _run_training_epoch(self) -> None:
         if self._distributed is not None:
             self.dataloader_train.sampler.set_epoch(self.progress_train.epoch)
         performance = self._training_performance
-        batches = (self._training_batches() if performance is None else
-                   performance.measure_batches(self._training_batches, self.progress_train))
+        profiler, utilization = self._training_profiler, self._gpu_utilization
+        make_batches = self._training_batches
+        if profiler is not None:
+            def profiled_batches():
+                return profiler.measure_batches(self._training_batches(), self.progress_train)
+
+            make_batches = profiled_batches
+        batches = (make_batches() if performance is None else
+                   performance.measure_batches(make_batches, self.progress_train))
         # TODO (#13): Progress bar à la tqdm?
         for mini_batch in batches:
-            self.do_one_training_iteration(mini_batch)
+            with profiler.region("train_batch") if profiler is not None else nullcontext():
+                self.do_one_training_iteration(mini_batch)
             if (not self._bounded_debug
                     and self.progress_train.iter_current_epoch % self.config_session.checkpoint_interval == 0):
                 checkpoint_started = perf_counter() if performance is not None else None
-                self._save_checkpoint()
+                with profiler.region("checkpoint") if profiler is not None else nullcontext():
+                    self._save_checkpoint()
                 if performance is not None:
                     performance.checkpoint_seconds += perf_counter() - checkpoint_started
             logging_started = perf_counter() if performance is not None else None
@@ -1280,6 +1295,8 @@ class TrainingBaseSession(ABC):
                                         len(self.dataloader_train))
             if performance is not None:
                 performance.logging_seconds += perf_counter() - logging_started
+            if utilization is not None:
+                utilization.sample(self.progress_train.iter_total)
 
         # The last mini-batch checkpoint can still contain a partial window. On
         # recovery the exhausted loader leads back here to apply that update once.
@@ -1352,8 +1369,27 @@ class TrainingBaseSession(ABC):
             self._phase = "training"
             self._validation_index = 0
 
+    @contextmanager
+    def _training_instrumentation(self):
+        config = self.config_session
+        if self._is_primary:
+            if config.gpu_utilization_interval is not None:
+                self._gpu_utilization = GPUUtilization(config.gpu_utilization_interval,
+                                                       self._execution_device, self.writer)
+            if config.training_profile is not None:
+                self._training_profiler = TrainingProfiler(config.training_profile, self._execution_device,
+                                                           self.run_dir)
+        try:
+            yield
+        finally:
+            if self._training_profiler is not None:
+                self._training_profiler.finish(publish=False)
+            if self._gpu_utilization is not None:
+                self._gpu_utilization.close()
+            self._gpu_utilization = self._training_profiler = None
+
     def train(self):
-        with self._execution_context():
+        with self._execution_context(), self._training_instrumentation():
             if self._distributed is not None:
                 self._run_distributed_training()
                 return

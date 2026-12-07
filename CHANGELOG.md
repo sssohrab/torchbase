@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add opt-in NVIDIA GPU utilization samples and short PyTorch training traces.
 - Extend the image reconstruction example to demonstrate starting and resuming a distributed run.
 - Add opt-in single-node DDP training, global validation, and rank-zero model export.
 - Resume a distributed run from a committed checkpoint with all ranks' loader, RNG, and accumulation state.

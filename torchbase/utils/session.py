@@ -114,6 +114,8 @@ class TrainingConfigSessionDict:
     accumulation_steps: int = 1
     precision: str = "full"
     performance_interval: int | None = None
+    gpu_utilization_interval: int | None = None
+    training_profile: dict[str, int] | None = None
     distributed: bool = False
     debug: DebugOptions | None = None
 
@@ -138,6 +140,8 @@ class TrainingConfigSessionDict:
             self.loss_function_params = _copy_config(self.loss_function_params)
         if self.scheduler_monitor is not None:
             self.scheduler_monitor = self.scheduler_monitor.copy()
+        if self.training_profile is not None:
+            self.training_profile = self.training_profile.copy()
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -149,6 +153,7 @@ class TrainingConfigSessionDict:
         max_grad_norm = self.max_grad_norm
         interval = self.scheduler_interval
         monitor = self.scheduler_monitor
+        profile = self.training_profile
         interval_valid = interval is None or isinstance(interval, str) and interval in ("update", "epoch")
         checks = {
             "device_name": isinstance(self.device_name, str) and bool(self.device_name),
@@ -173,6 +178,12 @@ class TrainingConfigSessionDict:
             "precision": isinstance(self.precision, str) and self.precision in ("full", "fp16", "bf16"),
             "performance_interval": self.performance_interval is None or (
                 type(self.performance_interval) is int and self.performance_interval > 0),
+            "gpu_utilization_interval": self.gpu_utilization_interval is None or (
+                type(self.gpu_utilization_interval) is int and self.gpu_utilization_interval > 0),
+            "training_profile": profile is None or (
+                isinstance(profile, dict) and profile.keys() == {"start_batch", "num_batches"}
+                and all(type(value) is int and value > 0 for value in profile.values())
+                and profile["num_batches"] <= 20),
             "distributed": type(self.distributed) is bool,
             "debug": self.debug is None or isinstance(self.debug, DebugOptions),
         }

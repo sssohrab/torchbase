@@ -92,6 +92,8 @@ def recovery_worker(folder, mode, device):
     config["session"]["scheduler_interval"] = "epoch"
     if mode == "exhausted":
         config["session"]["checkpoint_interval"] = 2
+        config["session"]["gpu_utilization_interval"] = 2
+        config["session"]["training_profile"] = {"start_batch": 1, "num_batches": 1}
     if mode == "incompatible":
         config["session"]["max_grad_norm"] *= 2
     session = RecoverySession(config, str(runs), create_run_dir_afresh=previous is None,
