@@ -10,9 +10,8 @@ supports a single training call. Unexpected rank failures are reported through `
 60-second timeout. Increase the resources available to a lagging worker or check whether its batch hooks have
 entered an unmatched collective if peers report a timeout.
 
-Fresh runs write the selected raw model weights to `network.pth`. Training checkpoints, exact resume, and warm
-starts for distributed sessions are tracked in [#55](https://github.com/sssohrab/torchbase/issues/55). Rank-zero
-batch metrics and performance charts describe that worker. Epoch loss and batch-mean scalars combine all workers'
+Runs write the selected raw model weights to `network.pth`. Rank-zero batch metrics and performance charts
+describe that worker. Epoch loss and batch-mean scalars combine all workers'
 sample-weighted results. Epoch metrics such as binary F1 are computed from combined counts.
 
 Custom whole-epoch metrics must implement `EpochMetric.merge_state(state)` to combine another worker's compact
@@ -39,6 +38,40 @@ Accelerate can wrap models, optimizers, schedulers and stateful loaders and prov
 - Save replicated model, optimizer, scheduler and scaler state once. Save rank-local loader positions, RNG, progress, metric accumulators, mutable buffers and any pending gradients and sample counts at the same completed mini-batch boundary. Write into a new checkpoint generation and publish it atomically only after all rank files are complete. Keep the last complete generation available after a failed save or a lost rank. Version the format with #66 and check process count and compatible settings before resuming.
 - Use finite process-group timeouts and allow launcher failures to stop the peer processes. Coordinate numerical checks that can safely reach a collective boundary. Start with a clear error for distributed fixed-batch diagnostics and individual-batch failure replay. Record the failing rank and phase in errors.
 
+### Resuming a run
+
+Relaunch the same script with `torchrun` on one node, use the original world size and device type, and pass the
+original run directory tag when you construct the session:
+
+```python
+session = MyTrainingSession(config, runs_parent_dir="runs",
+                            create_run_dir_afresh=False, source_run_dir_tag=run_tag)
+session()
+```
+
+Keep the experiment code, dataset contents and order, device mapping, precision, dependencies, and run settings
+the same. You can increase `num_epochs` or change `checkpoint_interval` and `performance_interval`. The checkpoint
+checks settings and dataloader shapes. It cannot verify the contents of a rebuilt dataset or the behavior of a custom
+hook. Distributed warm starts and changing the world size are unsupported.
+
+During training, `checkpoint_interval` counts completed local mini-batches. During validation it counts batch
+rounds across ranks. A worker that finishes early still participates in each save. Torchbase also saves before
+training and at phase boundaries, including before and after the epoch scheduler and best-model decisions.
+
+Each save stages one shared file and one file per worker under `states/distributed-checkpoints/`. The shared file
+holds model, optimizer, scheduler, scaler, and best-model state. Each worker's file holds the dataloader positions,
+RNG state, progress, metric state, buffers, and any gradients pending inside an accumulation window. Rank zero
+updates `states/distributed-checkpoint.pth` atomically once every required file has been written. An interrupted
+write leaves the old manifest in place. The next successful save removes superseded and incomplete generations.
+When resuming, Torchbase can rebuild a missing `network.pth` export from the checkpoint.
+
+Use a run directory visible to every worker on a filesystem that supports atomic replacement, and run one
+launcher at a time against that directory. Work after the most recent committed checkpoint is repeated. TensorBoard
+may retain events from repeated work. Per-rank random transforms running in the main process recover with the
+rank RNG. Transforms running in dataloader workers need compatible state hooks if they depend on mutable or
+random state beyond what TorchData tracks. Numerical results can vary across hardware, PyTorch versions, or
+CUDA collective implementations. [TorchData loader state](https://meta-pytorch.org/data/beta/torchdata.stateful_dataloader.html)
+
 ## Verification
 
 `python -m unittest tests.test_ddp_session` runs the actual session with two Gloo workers and compares model
@@ -51,8 +84,15 @@ environment and run:
 TORCHBASE_TEST_NCCL=1 python -m unittest tests.test_ddp_session.DistributedSessionTests.test_two_gpu_nccl_fp16_matches_reference
 ```
 
-The NCCL verification is pending. Recovery verification on two GPUs is tracked in
-[#56](https://github.com/sssohrab/torchbase/issues/56).
+The restart suite compares uninterrupted and relaunched sessions across training, uneven validation, and
+model selection. It also exercises an interrupted publication and a process lost after its rank write.
+
+```sh
+python -m unittest tests.test_distributed_recovery
+TORCHBASE_TEST_NCCL=1 python -m unittest tests.test_distributed_recovery.DistributedRecoveryTests.test_two_gpu_fp16_recovery_inside_accumulation_window
+```
+
+The two-GPU verification remains pending as part of [#56](https://github.com/sssohrab/torchbase/issues/56).
 
 `python -m unittest tests.test_distributed_prototype` launches two local Gloo workers. It checks that each rank can resume a stateful loader with the correct tail batch, restore RNG and pending gradients, and match a single-process update over the combined samples. It also checks a global F1 calculation over uneven validation partitions using the existing torchbase metric state. The test reconstructs models and loaders within each worker. Process restarts and failed multi-file saves are covered by the #55 implementation plan.
 

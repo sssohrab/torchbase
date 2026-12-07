@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Add opt-in single-node DDP training, global validation, and rank-zero model export. Distributed recovery is tracked separately.
+- Add opt-in single-node DDP training, global validation, and rank-zero model export.
+- Resume a distributed run from a committed checkpoint with all ranks' loader, RNG, and accumulation state.
 - Add opt-in TensorBoard reporting for training throughput, timing breakdowns, and CUDA memory.
 - Add opt-in CUDA FP16 and BF16 autocast, with checkpointed FP16 scaling and overflow-aware optimizer updates.
 - Version training checkpoints, validate resume settings, and preserve recovery from unversioned `v0.3.0` checkpoints.
