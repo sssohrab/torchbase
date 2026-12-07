@@ -114,6 +114,7 @@ class TrainingConfigSessionDict:
     accumulation_steps: int = 1
     precision: str = "full"
     performance_interval: int | None = None
+    distributed: bool = False
     debug: DebugOptions | None = None
 
     def __init__(self, config: dict):
@@ -172,6 +173,7 @@ class TrainingConfigSessionDict:
             "precision": isinstance(self.precision, str) and self.precision in ("full", "fp16", "bf16"),
             "performance_interval": self.performance_interval is None or (
                 type(self.performance_interval) is int and self.performance_interval > 0),
+            "distributed": type(self.distributed) is bool,
             "debug": self.debug is None or isinstance(self.debug, DebugOptions),
         }
         return [name for name, valid in checks.items() if not valid]

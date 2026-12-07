@@ -1,5 +1,25 @@
 # Single-node distributed training design
 
+Set `config["session"]["distributed"] = True` and `config["session"]["device_name"] = "cuda"` before constructing
+your session in a script's main entry point. Run `torchrun --standalone --nnodes=1 --nproc-per-node=2 train.py`
+on a node with two visible GPUs and a PyTorch build with NCCL. Set the device to `"cpu"` to use Gloo locally.
+The launch must have at least two workers and a fixed local world size. Every worker uses the same configuration.
+
+Torchbase owns the process group and closes it when training finishes or raises an error. A distributed session
+supports a single training call. Unexpected rank failures are reported through `torchrun`, and collectives have a
+60-second timeout. Increase the resources available to a lagging worker or check whether its batch hooks have
+entered an unmatched collective if peers report a timeout.
+
+Fresh runs write the selected raw model weights to `network.pth`. Training checkpoints, exact resume, and warm
+starts for distributed sessions are tracked in [#55](https://github.com/sssohrab/torchbase/issues/55). Rank-zero
+batch metrics and performance charts describe that worker. Epoch loss and batch-mean scalars combine all workers'
+sample-weighted results. Epoch metrics such as binary F1 are computed from combined counts.
+
+Custom whole-epoch metrics must implement `EpochMetric.merge_state(state)` to combine another worker's compact
+CPU state with their own. The state returned by `state_dict()` must support an empty accumulator, and merging
+must produce the same state as accumulating the underlying samples together. Torchbase calls `reset()`, merges
+every worker's state exactly once, then computes the metric. Metrics without this contract are rejected at setup.
+
 Use native PyTorch `DistributedDataParallel` (DDP) with `torchrun`, one process per GPU and a fixed process count. Use NCCL on CUDA and Gloo for portable two-process tests. PyTorch owns gradient communication. Torchbase owns the training loop, data partitions, metrics and checkpoint commits. `StatefulDataLoader` already saves worker state within each process, so torchbase can save one loader state per rank. [PyTorch DDP](https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html) · [TorchData loader state](https://meta-pytorch.org/data/beta/torchdata.stateful_dataloader.html)
 
 Accelerate can wrap models, optimizers, schedulers and stateful loaders and provides its own checkpoint lifecycle. Even with that integration, torchbase would still need to coordinate training and validation progress, per-rank snapshots and best-model selection. Native DDP keeps those responsibilities in one place and avoids a second training-state API. [Accelerate migration guide](https://huggingface.co/docs/accelerate/en/basic_tutorials/migration)
@@ -20,6 +40,19 @@ Accelerate can wrap models, optimizers, schedulers and stateful loaders and prov
 - Use finite process-group timeouts and allow launcher failures to stop the peer processes. Coordinate numerical checks that can safely reach a collective boundary. Start with a clear error for distributed fixed-batch diagnostics and individual-batch failure replay. Record the failing rank and phase in errors.
 
 ## Verification
+
+`python -m unittest tests.test_ddp_session` runs the actual session with two Gloo workers and compares model
+updates and validation to a deterministic single-process reference. It uses `torchrun` on Linux and a file-based
+rendezvous on macOS CI. It also exercises a rank-local NaN and CPU gradient scaling with an overflow on one rank.
+To run the same reference comparison with NCCL and native FP16 on a two-GPU node, use a CUDA-enabled Python
+environment and run:
+
+```sh
+TORCHBASE_TEST_NCCL=1 python -m unittest tests.test_ddp_session.DistributedSessionTests.test_two_gpu_nccl_fp16_matches_reference
+```
+
+The NCCL verification is pending. Recovery verification on two GPUs is tracked in
+[#56](https://github.com/sssohrab/torchbase/issues/56).
 
 `python -m unittest tests.test_distributed_prototype` launches two local Gloo workers. It checks that each rank can resume a stateful loader with the correct tail batch, restore RNG and pending gradients, and match a single-process update over the combined samples. It also checks a global F1 calculation over uneven validation partitions using the existing torchbase metric state. The test reconstructs models and loaders within each worker. Process restarts and failed multi-file saves are covered by the #55 implementation plan.
 

@@ -334,6 +334,29 @@ BF16 uses autocast without a gradient scaler. Exact resume uses the original pre
 the FP16 scaler together with any pending scaled gradients. To switch precision when reusing saved weights, start
 a fresh run.
 
+### Single-node distributed training
+
+Use one `torchrun` worker per GPU. In the script that constructs and runs your session, enable DDP and let each
+worker select its CUDA device.
+
+```python
+config["session"].update(distributed=True, device_name="cuda")
+```
+
+```sh
+torchrun --standalone --nnodes=1 --nproc-per-node=2 train.py
+```
+
+Each worker uses the configured mini-batch size. Torchbase shuffles and partitions training data, trimming at most
+one fewer sample than the number of workers per epoch to give every rank the same number of batches. Validation
+uses every sample once and combines results across ranks. Rank zero owns progress output, TensorBoard, and the
+best-model weights export.
+
+Use the default dataloaders and call `self.network(...)` once in `forward_pass` so Torchbase can route training
+through DDP. Set `device_name="cpu"` to develop with Gloo on one machine. The current implementation supports fresh
+runs and exports the selected model as `network.pth`. Distributed recovery, warm starts, bounded debug runs, and
+individual-batch failure capture are unavailable. [Distributed setup and metric contract](docs/distributed-training.md)
+
 ### Training performance
 
 Set `config["session"]["performance_interval"] = 40` to report performance every 40 training mini-batches.

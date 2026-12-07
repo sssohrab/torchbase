@@ -170,11 +170,17 @@ class _BinaryClassificationEpochMetric(EpochMetric):
         return {"name": self.name, "counts": list(self.counts)}
 
     def load_state_dict(self, state: dict) -> None:
+        self.counts = list(self._checked_counts(state))
+
+    def merge_state(self, state: dict) -> None:
+        self.counts = [left + right for left, right in zip(self.counts, self._checked_counts(state))]
+
+    def _checked_counts(self, state: dict) -> list[int]:
         counts = state.get("counts")
         if (state.get("name") != self.name or not isinstance(counts, list) or len(counts) != 4
                 or any(type(count) is not int or count < 0 for count in counts)):
             raise ValueError("Invalid or incompatible binary epoch metric state.")
-        self.counts = list(counts)
+        return counts
 
 
 class ImageReconstructionMetrics(BaseMetricsClass):
