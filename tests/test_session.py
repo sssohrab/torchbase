@@ -240,14 +240,13 @@ class TrainingBaseSessionStaticUnitTest(unittest.TestCase):
         self.assertTrue(torch.allclose(network_pretrained.conv2.weight, network_saved.conv2.weight))
 
     def test_network_to_device(self):
-        for parameter in self.session_fresh_run_fresh_network.network.parameters():
-            self.assertEqual(parameter.device.type, DEVICE_NAME)
-
-        for parameter in self.session_fresh_run_pretrained_network.network.parameters():
-            self.assertEqual(parameter.device.type, DEVICE_NAME)
-
-        for parameter in self.session_existing_run.network.parameters():
-            self.assertEqual(parameter.device.type, DEVICE_NAME)
+        expected_device = torch.device(DEVICE_NAME)
+        for session in (self.session_fresh_run_fresh_network, self.session_fresh_run_pretrained_network,
+                        self.session_existing_run):
+            for parameter in session.network.parameters():
+                self.assertEqual(parameter.device.type, expected_device.type)
+                if expected_device.index is not None:
+                    self.assertEqual(parameter.device.index, expected_device.index)
 
     def test_optimizer_loading(self):
         optimizer_saved = self.session_fresh_run_fresh_network.optimizer
