@@ -91,6 +91,24 @@ class MixedPrecisionTests(unittest.TestCase):
             supported.assert_called_once_with(including_emulation=False)
         self.assertEqual(list(Path(self.storage.name).iterdir()), [])
 
+    def test_unindexed_cuda_uses_the_selected_device_and_requested_autocast_dtype(self):
+        with patch("torch.cuda.is_available", return_value=True), \
+                patch("torch.cuda.device_count", return_value=2), \
+                patch("torch.cuda.current_device", return_value=1), \
+                patch("torch.cuda.device") as device_scope, \
+                patch("torch.cuda.is_bf16_supported", return_value=True), \
+                patch("torch.amp.GradScaler") as scaler, patch("torch.autocast") as autocast, \
+                patch.object(PrecisionSession, "_initialize_run"):
+            for precision, dtype in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
+                with self.subTest(precision=precision):
+                    session = PrecisionSession(self.config("cuda", precision), self.storage.name)
+                    device_scope.assert_called_once_with(torch.device("cuda:1"))
+                    session._autocast()
+                    autocast.assert_called_once_with(device_type="cuda", dtype=dtype)
+                    device_scope.reset_mock()
+                    autocast.reset_mock()
+            scaler.assert_called_once_with("cuda")
+
     def exercise_window_resume(self, config, dtype):
         device = torch.device(config["session"]["device_name"])
         scaled = config["session"]["precision"] == "fp16" or config["data"]["cpu_scaler"]
@@ -197,6 +215,22 @@ class MixedPrecisionTests(unittest.TestCase):
                 debug.do_one_training_iteration(batch)
         self.assertEqual(debug.optimizer_updates, 0)
         self.assertEqual(debug._grad_scaler.get_scale(), torch.amp.GradScaler("cpu").get_scale())
+
+    def test_scaled_batch_without_optimizer_gradients_does_not_advance_schedule(self):
+        config = self.config(cpu_scaler=True)
+        config["session"]["accumulation_steps"] = 1
+        session = self.make_session(config)
+        batch = {"inputs": torch.ones(3, 2), "target": torch.ones(3, 1)}
+
+        def detached_loss(*, output):
+            return output.detach().mean().requires_grad_()
+
+        with patch.object(session, "loss_function", detached_loss):
+            session.do_one_training_iteration(batch)
+        self.assertEqual(session.optimizer_updates, 0)
+        self.assertEqual(session.scheduler.last_epoch, 0)
+        session.do_one_training_iteration(batch)
+        self.assertEqual(session.optimizer_updates, 1)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires a CUDA GPU")
     def test_cuda_fp16_resume_and_precision_changes(self):
