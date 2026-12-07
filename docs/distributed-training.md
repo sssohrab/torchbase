@@ -74,28 +74,47 @@ CUDA collective implementations. [TorchData loader state](https://meta-pytorch.o
 
 ## Verification
 
-`python -m unittest tests.test_ddp_session` runs the actual session with two Gloo workers and compares model
-updates and validation to a deterministic single-process reference. It uses `torchrun` on Linux and a file-based
-rendezvous on macOS CI. It also exercises a rank-local NaN and CPU gradient scaling with an overflow on one rank.
-To run the same reference comparison with NCCL and native FP16 on a two-GPU node, use a CUDA-enabled Python
-environment and run:
+The [image reconstruction example](../examples/README.md#run-on-two-gpus) has commands for one GPU, two
+local CPU workers, and two GPUs. Its focused CPU tests exercise setup, the loss, metrics, and one optimizer
+step. The longer tests run two Gloo workers and check the example's launch and resume commands. They also
+compare a deterministic training run with a single-process reference and exercise a rank-local NaN, skipped
+updates, and checkpoint recovery. Linux tests use `torchrun`; macOS CI uses a file-based Gloo rendezvous.
 
 ```sh
-TORCHBASE_TEST_NCCL=1 python -m unittest tests.test_ddp_session.DistributedSessionTests.test_two_gpu_nccl_fp16_matches_reference
+uv run --locked python -m unittest examples.tests.test_image_reconstruction
+uv run --locked python -m unittest tests.test_examples tests.test_ddp_session tests.test_distributed_recovery
 ```
 
-The restart suite compares uninterrupted and relaunched sessions across training, uneven validation, and
-model selection. It also exercises an interrupted publication and a process lost after its rank write.
+### Two-GPU verification on Slurm
+
+Request one node, one Slurm task, and two CUDA GPUs. The one task runs the Python
+test suite, which launches both workers through `torchrun`. On UniGe Baobab,
+use the `shared-gpu` partition or a GPU partition available to your account.
+From the repository root on the allocated node, use an environment with matching
+CUDA-enabled PyTorch and torchvision:
 
 ```sh
-python -m unittest tests.test_distributed_recovery
-TORCHBASE_TEST_NCCL=1 python -m unittest tests.test_distributed_recovery.DistributedRecoveryTests.test_two_gpu_fp16_recovery_inside_accumulation_window
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 TORCHBASE_TEST_NCCL=1
+python -m unittest -v \
+  tests.test_ddp_session.DistributedSessionTests.test_two_gpu_nccl_fp16_matches_reference \
+  tests.test_distributed_recovery.DistributedRecoveryTests.test_two_gpu_fp16_recovery_inside_accumulation_window \
+  tests.test_examples.DistributedImageExampleTest.test_cuda_example_starts_and_resumes_with_two_workers
 ```
 
-The FP16 training comparison and mid-accumulation restart both passed on Baobab with two GeForce RTX 2080 Ti
-GPUs, PyTorch 2.9.0+cu128, CUDA 12.8, and NCCL 2.27.5. The end-to-end example and hardware failure-injection
-verification are tracked in [#56](https://github.com/sssohrab/torchbase/issues/56).
+The training comparison allows an absolute error of `1e-4` against the FP32 reference to account for FP16
+rounding and collective order. The same-environment FP16 restart comparison uses `rtol=1e-5` and
+`atol=1e-6` for the model, `1e-6` absolute tolerance for validation loss, and exact agreement for update
+counts, scaler state, and best-model epochs. It forces a write error on rank one and then an exit after
+rank one's file is written. Both failed launches must leave the same generation committed before the
+final restart. The example test launches the documented CLI options, resumes the same directory, and
+checks update counts and per-rank validation progress.
 
-`python -m unittest tests.test_distributed_prototype` launches two local Gloo workers. It checks that each rank can resume a stateful loader with the correct tail batch, restore RNG and pending gradients, and match a single-process update over the combined samples. It also checks a global F1 calculation over uneven validation partitions using the existing torchbase metric state. The test reconstructs models and loaders within each worker. Process restarts and failed multi-file saves are covered by the #55 implementation plan.
+Check that all three tests report success. If they skip or fail at device discovery, verify that the
+job sees two GPUs and that the Python environment provides CUDA and NCCL. For a failed rank, check the
+first worker error in the launcher log. Wait for the Slurm job to finish before resuming against the
+same run directory. The tests use temporary run directories. Keep the Slurm log for the hardware
+and software versions and the result. Ordinary CI continues to run without GPUs.
 
-On UniGe Slurm, request one node with two CUDA GPUs in the same allocation. Run one `torchrun` launcher on that node with two workers, so each worker can bind to its own allocated device. Use the same locked environment for the uninterrupted and resumed runs. Verify uneven validation, clipping, accumulation, scheduling and supported mixed precision, then inject an interruption within a window, restart the launcher and compare the result with the uninterrupted run. Test a rank failure and a failed checkpoint write before marking #56 complete. Record the node's GPU model, PyTorch and CUDA versions, commands and outcomes.
+The Baobab verification used two GeForce RTX 2080 Ti GPUs on one node, NVIDIA driver 620.70.10,
+PyTorch 2.9.0+cu128, torchvision 0.24.0+cu128, CUDA 12.8, and NCCL 2.27.5. The job and result
+are recorded in the pull request linked from [#56](https://github.com/sssohrab/torchbase/issues/56).

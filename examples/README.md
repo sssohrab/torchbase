@@ -82,6 +82,38 @@ Training metrics include predictions from successive updates of the network.
 The `validation-train` curves instead evaluate the training images using the
 fixed network at the end of the epoch. These are different measurements.
 
+## Run on two GPUs
+
+Use an environment with CUDA-enabled PyTorch, its matching `torchvision`, and
+Torchbase installed from this checkout. Use the same environment for training and
+recovery. The locked Linux environment above uses CPU wheels.
+
+From the repository root in the CUDA environment:
+
+```sh
+python -m examples.image_reconstruction --device cuda --epochs 2
+torchrun --standalone --nnodes=1 --nproc-per-node=2 -m examples.image_reconstruction \
+  --distributed --device cuda --precision fp16 --epochs 2 --runs-dir runs/ddp
+```
+
+The distributed mode uses two images per mini-batch on each GPU, accumulates gradients
+for up to two mini-batches, clips them, and advances a step-based learning-rate
+schedule after each optimizer update. With two GPUs, 20 training images yield five
+batches per rank and a partial final accumulation window. Five validation images yield
+uneven shards. Torchbase includes every validation image and reports global validation
+results. Rank zero prints the run directory and writes TensorBoard events and model
+weights. Omit `--precision fp16` to use full precision.
+
+For local development with Gloo, run two CPU workers from the locked environment:
+
+```sh
+OMP_NUM_THREADS=1 uv run --locked torchrun --standalone --nnodes=1 --nproc-per-node=2 \
+  -m examples.image_reconstruction --distributed --device cpu --epochs 1 --runs-dir runs/ddp-cpu
+```
+
+On macOS CI, the tests use a file-based Gloo rendezvous to avoid launcher timeouts.
+[Distributed verification and Slurm setup](../docs/distributed-training.md#verification)
+
 ## Recover an experiment
 
 Use the **run directory** printed by the program, not `states/checkpoint.pth`:
@@ -121,6 +153,27 @@ contains the **selected best model**, which may differ from the latest network.
 Temporary checkpoint writes are atomically replaced, assuming one writer and a
 filesystem supporting atomic replacement. TensorBoard may retain events from
 iterations repeated after recovery.
+
+### Resume a distributed run
+
+Wait for `states/distributed-checkpoint.pth` to appear before stopping the launcher.
+On Slurm, a new job can resume once the previous job has exited. Use the same worker
+count and the original run directory printed by rank zero:
+
+```sh
+torchrun --standalone --nnodes=1 --nproc-per-node=2 -m examples.image_reconstruction \
+  --resume runs/ddp/YOUR_RUN_TAG --epochs 3
+```
+
+The example reads the saved device, distributed mode, and precision. To extend a run,
+give the new total epoch count. A resumed run repeats work after the last checkpoint
+that all workers finished writing. Keep the entire run directory, including
+`states/distributed-checkpoints/`, until you are done resuming. A copied `network.pth`
+is enough to load the selected model for inference.
+
+If CUDA is unavailable, check that the process is using a CUDA-enabled PyTorch and sees
+both GPUs. Start one `torchrun` launcher per Slurm job. If workers are still shutting
+down after a failure, wait for the job to exit before relaunching against the same run directory.
 
 ## Load the selected model
 
@@ -193,3 +246,7 @@ the runnable example. The recovery tests interrupt training and evaluation betwe
 checkpoint saves, then compare the recovered state with an uninterrupted run. The interruption is injected by
 the tests; it is not a special mode in the example. CI runs these tests against
 the built wheel, keeping the examples outside the library package.
+
+The same suite runs the distributed example with two CPU workers, checks that rank zero
+prints the run directory once, and resumes it to extend the saved run. The real two-GPU
+tests are opt-in. [Two-GPU verification commands](../docs/distributed-training.md#verification)
