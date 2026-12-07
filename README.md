@@ -313,6 +313,27 @@ operations can produce different results from a single forward pass over the com
 window's mini-batch and sample counts. With dense gradients this can add roughly the size of one gradient tensor per
 optimizer parameter. Resume with the same `accumulation_steps` and optimizer parameter groups.
 
+### Automatic mixed precision
+
+Use mixed precision on a CUDA GPU to reduce activation memory and let eligible operations use FP16 or BF16.
+The performance benefit depends on the hardware, model, and batch size.
+
+```python
+config["session"]["device_name"] = "cuda:0"
+config["session"]["precision"] = "fp16"  # Or "bf16" on GPUs with native bfloat16 support.
+```
+
+`"full"` is the default. Both mixed-precision modes use PyTorch autocast for the model forward pass and loss in
+training and validation. Keep model parameters in their usual precision and let autocast choose operation dtypes.
+Set up custom loss functions to support autocast.
+
+FP16 dynamically scales gradients, keeping the scale fixed within each accumulation window and unscaling before
+clipping. A gradient overflow discards that update without advancing the update-based learning-rate scheduler.
+Numerical debug mode instead raises when it detects a non-finite gradient, including overflow in scaled gradients.
+BF16 uses autocast without a gradient scaler. Exact resume uses the original precision and CUDA device, restoring
+the FP16 scaler together with any pending scaled gradients. To switch precision when reusing saved weights, start
+a fresh run.
+
 ### Numerical debugging
 
 In a typical deep learning experiment, the loss can suddenly become `NaN` or infinite. To track down the cause, you

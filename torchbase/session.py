@@ -43,9 +43,18 @@ class TrainingBaseSession(ABC):
                  tag_postfix: None | str = None):
 
         self.config_session, self.config_data, self.config_metrics, self.config_network = self.setup_configs(config)
+        self.device = torch.device(self.config_session.device_name)
+        precision = self.config_session.precision
+        if precision != "full" and (self.device.type != "cuda" or not torch.cuda.is_available()):
+            raise ValueError(f"precision={precision!r} requires an available CUDA device.")
+        self._execution_device = self.device
+        if self.device.type == "cuda" and self.device.index is None and torch.cuda.is_available():
+            self._execution_device = torch.device("cuda", torch.cuda.current_device())
+        if precision != "full" and self._execution_device.index >= torch.cuda.device_count():
+            raise ValueError(f"CUDA device {self._execution_device} is unavailable for precision={precision!r}.")
         debug = self.config_session.debug
         if (debug is not None and debug.capture_failure
-                and torch.device(self.config_session.device_name).type not in ("cpu", "cuda")):
+                and self.device.type not in ("cpu", "cuda")):
             raise ValueError("Failure capture requires a CPU or CUDA session.")
         if self._bounded_debug:
             if not create_run_dir_afresh:
@@ -54,7 +63,10 @@ class TrainingBaseSession(ABC):
                 raise TypeError("tag_postfix must be a string.")
             suffix = f"_{tag_postfix}" if tag_postfix else ""
             tag_postfix = f"debug-{uuid4().hex[:8]}{suffix}"
-        with self._debug_execution():
+        with self._execution_context():
+            if precision == "bf16" and not torch.cuda.is_bf16_supported(including_emulation=False):
+                raise ValueError(f"precision='bf16' requires native bfloat16 support on {self._execution_device}.")
+            self._grad_scaler = torch.amp.GradScaler("cuda") if precision == "fp16" else None
             self._initialize_run(runs_parent_dir, create_run_dir_afresh, source_run_dir_tag, tag_postfix)
 
     @property
@@ -62,9 +74,19 @@ class TrainingBaseSession(ABC):
         debug = self.config_session.debug
         return debug is not None and debug.bounded
 
-    def _debug_execution(self):
+    def _execution_context(self):
         debug = self.config_session.debug
-        return nullcontext() if debug is None else debug.execution(self.config_session.device_name)
+        if debug is not None:
+            return debug.execution(str(self._execution_device))
+        # RNG checkpoints use the current CUDA device, including during run setup.
+        return torch.cuda.device(self._execution_device) if self.device.type == "cuda" else nullcontext()
+
+    def _autocast(self):
+        precision = self.config_session.precision
+        if precision == "full":
+            return nullcontext()
+        dtype = torch.float16 if precision == "fp16" else torch.bfloat16
+        return torch.autocast(device_type="cuda", dtype=dtype)
 
     def _initialize_run(self, runs_parent_dir: str | None, create_run_dir_afresh: bool,
                         source_run_dir_tag: str | None, tag_postfix: str | None) -> None:
@@ -80,8 +102,6 @@ class TrainingBaseSession(ABC):
             self._failure_setup_rng = RandomnessGeneratorStates().to_dict()
         if create_run_dir_afresh:
             self.save_config_to_run_dir(True)
-
-        self.device = torch.device(self.config_session.device_name)  # TODO
 
         self.dataset_train, self.datasets_valid_dict = self._init_datasets()
         self.dataloader_train, self.dataloader_valid_dict = self.init_dataloaders()
@@ -375,9 +395,22 @@ class TrainingBaseSession(ABC):
                 "interval": self.config_session.scheduler_interval, "monitor": self.config_session.scheduler_monitor}
 
     def _optimizer_state(self) -> dict:
-        return {"optimizer": self.optimizer.state_dict(), "optimizer_updates": self.optimizer_updates,
-                "scheduler": (None if self.scheduler is None else
-                              {"settings": self._scheduler_settings(), "state": self.scheduler.state_dict()})}
+        state = {"optimizer": self.optimizer.state_dict(), "optimizer_updates": self.optimizer_updates,
+                 "scheduler": (None if self.scheduler is None else
+                               {"settings": self._scheduler_settings(), "state": self.scheduler.state_dict()})}
+        if self._grad_scaler is not None:
+            state["grad_scaler"] = self._grad_scaler.state_dict()
+        return state
+
+    def _restore_optimizer_state(self, checkpoint: dict) -> None:
+        if self._grad_scaler is not None:
+            state = checkpoint.get("grad_scaler")
+            if not isinstance(state, dict) or not self._grad_scaler.state_dict().keys() <= state.keys():
+                raise ValueError("Invalid checkpoint: required gradient scaler state is missing.")
+            self._grad_scaler.load_state_dict(state)
+        # Restore the scheduler before loading the optimizer's saved learning rates.
+        self._restore_scheduler(checkpoint)
+        self.optimizer.load_state_dict(checkpoint["optimizer"])
 
     def _restore_scheduler(self, checkpoint: dict) -> None:
         if self.scheduler is None and "scheduler" not in checkpoint and "optimizer_updates" not in checkpoint:
@@ -405,8 +438,8 @@ class TrainingBaseSession(ABC):
         optimizer = type(self.optimizer)
         return {
             "world_size": 1,
-            "precision": "full",
-            "device": str(self.device),
+            "precision": config.precision,
+            "device": str(self.device if config.precision == "full" else self._execution_device),
             "optimizer_type": f"{optimizer.__module__}.{optimizer.__qualname__}",
             "learning_rate": config.learning_rate,
             "weight_decay": config.weight_decay,
@@ -428,16 +461,16 @@ class TrainingBaseSession(ABC):
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
         settings = self._checkpoint_resume_settings()
         saved_settings = validate_training_checkpoint(checkpoint, settings)
-        if not create_run_dir_afresh and saved_settings is not None:
-            for name, value in settings.items():
-                if saved_settings[name] != value:
+        if not create_run_dir_afresh:
+            if saved_settings is None:
+                saved_settings = {"precision": "full"}
+            for name, value in saved_settings.items():
+                if name in settings and settings[name] != value:
                     raise ValueError(f"Incompatible checkpoint setting {name!r}. "
                                      "Use the original setting or start a fresh run from the saved weights.")
         self.network.load_state_dict(checkpoint["network"])
         if not create_run_dir_afresh:
-            # The scheduler is constructed and restored before loading the optimizer's saved learning rates.
-            self._restore_scheduler(checkpoint)
-            self.optimizer.load_state_dict(checkpoint["optimizer"])
+            self._restore_optimizer_state(checkpoint)
             self._loaded_checkpoint = checkpoint
 
     def _restore_training_state(self) -> None:
@@ -763,6 +796,8 @@ class TrainingBaseSession(ABC):
         return outputs
 
     def _backward_checked(self, loss, location):
+        if self._grad_scaler is not None:
+            loss = self._grad_scaler.scale(loss)
         debug = self.config_session.debug
         if debug is None:
             loss.backward()
@@ -773,18 +808,53 @@ class TrainingBaseSession(ABC):
             raise RuntimeError(f"{location}: backward failed: {error}") from error
         self._check_debug_parameters(location, gradients=True)
 
-    def _step_optimizer(self, location: str) -> None:
+    def _step_optimizer(self, location: str, *, samples: int | None = None) -> None:
         debug = self.config_session.debug
+        scaler = self._grad_scaler
+        parameters = self._optimizer_parameters() if (
+            scaler is not None or samples is not None or self.config_session.max_grad_norm is not None) else []
+        if scaler is not None:
+            if not any(parameter.grad is not None for parameter in parameters):
+                return
+            scaler.unscale_(self.optimizer)
+        gradients = [parameter.grad for parameter in parameters if parameter.grad is not None]
+        if samples is not None:
+            with torch.no_grad():
+                for gradient in gradients:
+                    gradient.div_(samples)
+        if debug is not None and (samples is not None or scaler is not None):
+            self._check_debug_parameters(location, gradients=True)
+
         grad_norm = None
         if self.config_session.max_grad_norm is not None:
             try:
-                grad_norm = torch.nn.utils.clip_grad_norm_(self._optimizer_parameters(),
+                grad_norm = torch.nn.utils.clip_grad_norm_(parameters,
                                                           self.config_session.max_grad_norm, error_if_nonfinite=True)
             except RuntimeError as error:
-                if debug is None:
+                if debug is not None:
+                    raise RuntimeError(f"{location}: gradient clipping failed: {error}") from error
+                if scaler is None:
                     raise
-                raise RuntimeError(f"{location}: gradient clipping failed: {error}") from error
-        self.optimizer.step()
+                try:
+                    check_finite(gradients, location, "optimizer gradients")
+                except FloatingPointError:
+                    # Let the scaler skip the update on overflow.
+                    pass
+                else:
+                    raise
+        if scaler is None:
+            self.optimizer.step()
+        else:
+            scale = scaler.get_scale()
+            scaler.step(self.optimizer)
+            scaler.update()
+            updated_scale = scaler.get_scale()
+            if updated_scale == 0:
+                raise FloatingPointError(f"{location}: FP16 gradient scale underflowed to zero.")
+            if updated_scale < scale:
+                if samples is None:
+                    self.optimizer.zero_grad(set_to_none=True)
+                return
         if debug is not None and debug.check_parameters:
             self._check_debug_parameters(location)
         self.optimizer_updates += 1
@@ -794,13 +864,7 @@ class TrainingBaseSession(ABC):
             self.writer.add_scalar("training/optimizer/grad_norm", grad_norm, self.optimizer_updates)
 
     def _finish_accumulation(self, location: str) -> None:
-        with torch.no_grad():
-            for parameter in self._optimizer_parameters():
-                if parameter.grad is not None:
-                    parameter.grad.div_(self._accumulated_samples)
-        if self.config_session.debug is not None:
-            self._check_debug_parameters(location, gradients=True)
-        self._step_optimizer(location)
+        self._step_optimizer(location, samples=self._accumulated_samples)
         self.optimizer.zero_grad(set_to_none=True)
         self._accumulated_batches = 0
         self._accumulated_samples = 0
@@ -824,8 +888,9 @@ class TrainingBaseSession(ABC):
         location = self._batch_location()
         debug = self.config_session.debug
         with torch.autograd.set_detect_anomaly(True) if debug is not None and debug.anomaly_detection else nullcontext():
-            outs_dict = self._forward_pass_checked(mini_batch, location)
-            loss = self.loss_function(**_keyword_arguments(self.loss_function, outs_dict))
+            with self._autocast():
+                outs_dict = self._forward_pass_checked(mini_batch, location)
+                loss = self.loss_function(**_keyword_arguments(self.loss_function, outs_dict))
             if debug is not None:
                 check_finite(loss, location, "loss")
             elif torch.isnan(loss).any().item():
@@ -859,10 +924,10 @@ class TrainingBaseSession(ABC):
     def do_one_validation_iteration(self, mini_batch: Dict[str, Any | torch.Tensor], valid_dataset_name: str) -> None:
         self.network.eval()
         location = self._batch_location(valid_dataset_name)
-        with torch.no_grad():
-            outs_dict = self._forward_pass_checked(mini_batch, location)
-
-        loss = self.loss_function(**_keyword_arguments(self.loss_function, outs_dict))
+        with self._autocast():
+            with torch.no_grad():
+                outs_dict = self._forward_pass_checked(mini_batch, location)
+            loss = self.loss_function(**_keyword_arguments(self.loss_function, outs_dict))
         if self.config_session.debug is not None:
             check_finite(loss, location, "loss")
             self._check_debug_parameters(location, gradients=True)
@@ -956,7 +1021,7 @@ class TrainingBaseSession(ABC):
             self._validation_index = 0
 
     def train(self):
-        with self._debug_execution():
+        with self._execution_context():
             if self._bounded_debug:
                 try:
                     self._run_bounded_debug()
