@@ -18,6 +18,7 @@ import torch
 import torch.distributed as dist
 
 from torchbase import TrainingBaseSession
+from torchbase.utils.checkpoint import DistributedCheckpointStore
 from torchbase.utils.data import ValidationDatasetsDict
 from torchbase.utils.distributed import DistributedRun
 from torchbase.utils.metrics import EpochMetric
@@ -214,8 +215,10 @@ class DistributedSessionTests(unittest.TestCase):
                     DistributedRun.from_environment(True, torch.device("cuda:0"))
             with self.assertRaisesRegex(ValueError, "CUDA/NCCL and CPU/Gloo"):
                 DistributedRun.from_environment(True, torch.device("mps"))
-            with self.assertRaisesRegex(ValueError, "recovery and warm starts"):
+            with self.assertRaisesRegex(ValueError, "requires source_run_dir_tag"):
                 ParallelSession(config(), create_run_dir_afresh=False)
+            with self.assertRaisesRegex(ValueError, "do not support warm starts"):
+                ParallelSession(config(), source_run_dir_tag="source")
             debug_config = config()
             debug_config["session"]["debug"] = {"max_batches": 1}
             with self.assertRaisesRegex(ValueError, "bounded debug"):
@@ -267,7 +270,8 @@ class DistributedSessionTests(unittest.TestCase):
 
         run_dir = Path(primary["run_dir"])
         self.assertTrue((run_dir / "config.json").is_file())
-        self.assertFalse((run_dir / "states" / "checkpoint.pth").exists())
+        generation = DistributedCheckpointStore(run_dir / "states", 2).read_generation()
+        self.assertEqual({file.name for file in generation.iterdir()}, {"shared.pth", "rank-0.pth", "rank-1.pth"})
         self.assertEqual(len(list(run_dir.glob("events.out.tfevents.*"))), 1)
         exported = torch.load(run_dir / "network.pth", weights_only=True, map_location="cpu")
         self.assertEqual(set(exported), {"weight", "bias", "validation_shift"})
@@ -359,28 +363,36 @@ class DistributedSessionTests(unittest.TestCase):
 
 
 def run_worker(folder, mode, device):
+    run = worker
+    if mode.startswith("recovery-"):
+        from tests.test_distributed_recovery import recovery_worker
+
+        run = recovery_worker
     coverage_config = os.environ.get("TORCHBASE_TEST_COVERAGE_CONFIG")
     if coverage_config is None:
-        worker(folder, mode, device)
+        run(folder, mode, device)
     else:
         from coverage import Coverage
 
         collector = Coverage(config_file=coverage_config if coverage_config != "-" else True, data_suffix=True)
-        with collector.collect():
-            worker(folder, mode, device)
-        collector.save()
+        try:
+            with collector.collect():
+                run(folder, mode, device)
+        finally:
+            collector.save()
 
 
-def _local_gloo_worker(rank, folder, mode):
+def _local_gloo_worker(rank, folder, mode, rendezvous):
     os.environ.update({"WORLD_SIZE": "2", "LOCAL_WORLD_SIZE": "2", "RANK": str(rank), "LOCAL_RANK": str(rank)})
-    initialize_process_group = partial(dist.init_process_group, init_method=Path(folder, "gloo-store").as_uri(),
-                                       rank=rank, world_size=2)
+    initialize_process_group = partial(dist.init_process_group, init_method=rendezvous, rank=rank, world_size=2)
     with patch.object(dist, "init_process_group", initialize_process_group):
         run_worker(folder, mode, "cpu")
 
 
 def spawn_local_gloo(folder, mode):
-    torch.multiprocessing.spawn(_local_gloo_worker, args=(folder, mode), nprocs=2)
+    with tempfile.TemporaryDirectory() as store_dir:
+        rendezvous = Path(store_dir, "gloo-store").as_uri()
+        torch.multiprocessing.spawn(_local_gloo_worker, args=(folder, mode, rendezvous), nprocs=2)
 
 
 if __name__ == "__main__":

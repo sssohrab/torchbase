@@ -353,9 +353,11 @@ uses every sample once and combines results across ranks. Rank zero owns progres
 best-model weights export.
 
 Use the default dataloaders and call `self.network(...)` once in `forward_pass` so Torchbase can route training
-through DDP. Set `device_name="cpu"` to develop with Gloo on one machine. The current implementation supports fresh
-runs and exports the selected model as `network.pth`. Distributed recovery, warm starts, bounded debug runs, and
-individual-batch failure capture are unavailable. [Distributed setup and metric contract](docs/distributed-training.md)
+through DDP. Set `device_name="cpu"` to develop with Gloo on one machine. To resume, launch with the original
+number of workers and construct the session with `create_run_dir_afresh=False` and the original `source_run_dir_tag`.
+Torchbase recovers the last checkpoint completed by all workers and exports the selected model as `network.pth`.
+Distributed warm starts, bounded debug runs, and individual-batch failure capture are unavailable.
+[Distributed setup and recovery](docs/distributed-training.md)
 
 ### Training performance
 

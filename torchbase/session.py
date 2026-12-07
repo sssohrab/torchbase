@@ -5,7 +5,8 @@ from torchbase.utils.data import ValidationDatasetsDict
 from torchbase.utils.metrics import BaseMetricsClass, EpochMetric, _keyword_arguments
 from torchbase.utils.logger import ProgressManager, ValuesLogger, LoggableParams
 from torchbase.utils.performance import TrainingPerformance
-from torchbase.utils.checkpoint import TRAINING_CHECKPOINT_VERSION, atomic_torch_save, validate_training_checkpoint
+from torchbase.utils.checkpoint import (DISTRIBUTED_CHECKPOINT_NAME, TRAINING_CHECKPOINT_VERSION,
+                                        DistributedCheckpointStore, atomic_torch_save, validate_training_checkpoint)
 from torchbase.utils.debug import check_finite
 from torchbase.utils.failure import capture_training_failure, replay_training_failure
 from torchbase.utils.distributed import DistributedRun, SilentWriter
@@ -53,8 +54,10 @@ class TrainingBaseSession(ABC):
         self._ddp_network = None
         if self._distributed is not None:
             self.device = self._distributed.device
-            if not create_run_dir_afresh or source_run_dir_tag is not None:
-                raise ValueError("Distributed checkpoint recovery and warm starts require the distributed recovery feature.")
+            if create_run_dir_afresh and source_run_dir_tag is not None:
+                raise ValueError("Distributed sessions support exact resume, but do not support warm starts.")
+            if not create_run_dir_afresh and source_run_dir_tag is None:
+                raise ValueError("Distributed resume requires source_run_dir_tag.")
             if type(self).init_dataloaders is not TrainingBaseSession.init_dataloaders:
                 raise ValueError("Distributed sessions require the default init_dataloaders implementation.")
         precision = self.config_session.precision
@@ -121,14 +124,19 @@ class TrainingBaseSession(ABC):
     def _initialize_run(self, runs_parent_dir: str | None, create_run_dir_afresh: bool,
                         source_run_dir_tag: str | None, tag_postfix: str | None) -> None:
         distributed = self._distributed
+        self._checkpoint_generation = None
         if distributed is None:
             self._initialize_run_directory(runs_parent_dir, create_run_dir_afresh, source_run_dir_tag, tag_postfix)
         else:
             def initialize_directory():
-                self._initialize_run_directory(runs_parent_dir, True, None, tag_postfix)
-                return self.run_dir, RandomnessGeneratorStates().to_dict()
+                self._initialize_run_directory(runs_parent_dir, create_run_dir_afresh, source_run_dir_tag, tag_postfix)
+                store = DistributedCheckpointStore(os.path.join(self.run_dir, "states"), distributed.world_size)
+                generation = None if create_run_dir_afresh else store.read_generation()
+                return self.run_dir, RandomnessGeneratorStates().to_dict(), generation
 
-            self.run_dir, initial_rng = distributed.primary_call(initialize_directory)
+            self.run_dir, initial_rng, self._checkpoint_generation = distributed.primary_call(initialize_directory)
+            self._checkpoint_store = DistributedCheckpointStore(os.path.join(self.run_dir, "states"),
+                                                                distributed.world_size)
             RandomnessGeneratorStates.from_dict(initial_rng).apply()
         seed = torch.initial_seed() % (2**63) if distributed is not None else None
 
@@ -156,17 +164,27 @@ class TrainingBaseSession(ABC):
         self.best_model_epoch = None
         self._phase = "training"
         self._validation_index = 0
-        self._pending_loader_rng = {}
+        self._validation_round = 0
+        self._pending_loader_states = {}
         self._training_performance = None
         self.load_network_and_optimizer_states_if_relevant(source_run_dir_tag, create_run_dir_afresh)
 
         self.writer = SummaryWriter(log_dir=self.run_dir) if self._is_primary else SilentWriter(self.run_dir)
-        self._initialize_logging(create_run_dir_afresh)
-        if distributed is not None:
-            with distributed.check_ranks("session setup"):
-                self._validate_distributed_training()
-            self._ddp_network = distributed.wrap(self.network)
-            distributed.seed_training(seed, loaders)
+        try:
+            with distributed.check_ranks("session setup") if distributed is not None else nullcontext():
+                self._initialize_logging()
+                self._validate_scheduler_monitor()
+                if distributed is not None:
+                    self._validate_distributed_training()
+            if distributed is not None:
+                self._ddp_network = distributed.wrap(self.network)
+                distributed.seed_training(seed, loaders)
+            if not create_run_dir_afresh:
+                self._resume_training()
+        except BaseException:
+            self.writer.close()
+            raise
+        self._loaded_checkpoint = None
 
     def _initialize_run_directory(self, runs_parent_dir, create_run_dir_afresh, source_run_dir_tag, tag_postfix):
         self.run_dir = self.setup_run_dir_for_logging(runs_parent_dir,
@@ -176,13 +194,16 @@ class TrainingBaseSession(ABC):
 
         if create_run_dir_afresh and self.config_session.debug is not None:
             self.config_session.debug.seed_fresh_run()
-        self.configure_states_dir_and_randomness_sources(self.run_dir, create_run_dir_afresh)
+        if not create_run_dir_afresh and self._distributed is not None:
+            RandomnessGeneratorStates.load(os.path.join(self.run_dir, "states", SAVED_RNG_NAME)).apply()
+        else:
+            self.configure_states_dir_and_randomness_sources(self.run_dir, create_run_dir_afresh)
         if self.config_session.debug is not None and self.config_session.debug.capture_failure:
             self._failure_setup_rng = RandomnessGeneratorStates().to_dict()
         if create_run_dir_afresh:
             self.save_config_to_run_dir(True)
 
-    def _initialize_logging(self, create_run_dir_afresh: bool):
+    def _initialize_logging(self):
         metrics_classes = self.init_metrics()
         self.metrics_functionals_dict = self.get_metrics_functionals_dict_from_metrics_classes(metrics_classes)
 
@@ -208,7 +229,6 @@ class TrainingBaseSession(ABC):
         accumulators = [metric for logger in [self.value_logger_train, *self.value_logger_valid_dict.values()]
                         for metric in logger.epoch_metrics.values()]
         if len({id(metric) for metric in accumulators}) != len(accumulators):
-            self.writer.close()
             raise ValueError("get_epoch_metric must return fresh, independent accumulators for every dataset.")
 
         self.best_validation_loss_dict = {
@@ -217,17 +237,23 @@ class TrainingBaseSession(ABC):
 
         self.hparams_dict = self.init_hparams_dict()
 
-        try:
-            self._validate_scheduler_monitor()
-            if not create_run_dir_afresh:
-                # Initialization consumes randomness while rebuilding data and
-                # the network. Restore continuation randomness only afterwards.
-                self._restore_training_state()
-                self.save_config_to_run_dir(False)
-        except Exception:
-            self.writer.close()
-            raise
-        self._loaded_checkpoint = None
+    def _resume_training(self):
+        distributed = self._distributed
+        # Rebuild loaders and wrap the model before restoring continuation RNG
+        # and rank-local buffers. The DDP constructor synchronizes buffers.
+        with distributed.check_ranks("checkpoint restore") if distributed is not None else nullcontext():
+            self._restore_training_state()
+
+        def restore_run_files():
+            best_model = self._loaded_checkpoint["best_model"]
+            if best_model is not None:
+                atomic_torch_save(best_model, os.path.join(self.run_dir, SAVED_NETWORK_NAME))
+            self.save_config_to_run_dir(False)
+
+        if distributed is None:
+            restore_run_files()
+        else:
+            distributed.primary_call(restore_run_files)
 
     def _validate_distributed_datasets(self):
         distributed = self._distributed
@@ -337,6 +363,8 @@ class TrainingBaseSession(ABC):
                                     "This is not a valid source".format(source_states_dir))
 
         if not os.path.exists(os.path.join(source_states_dir, SAVED_CHECKPOINT_NAME)):
+            if os.path.isfile(os.path.join(source_states_dir, DISTRIBUTED_CHECKPOINT_NAME)):
+                raise ValueError("Resume this distributed checkpoint with the original torchrun world size.")
             raise FileNotFoundError("No checkpoint.pth found. A complete checkpoint is required to resume an experiment.")
 
     def add_writer_custom_scalar_logging_layout(self, layout_dict: Dict):
@@ -528,7 +556,7 @@ class TrainingBaseSession(ABC):
     def _checkpoint_resume_settings(self) -> dict:
         config = self.config_session
         optimizer = type(self.optimizer)
-        return {
+        settings = {
             "world_size": 1,
             "precision": config.precision,
             "device": str(self.device if config.precision == "full" else self._execution_device),
@@ -540,9 +568,22 @@ class TrainingBaseSession(ABC):
             # Normalize tuples the same way as the saved JSON configuration.
             "loss_function_params": json.loads(json.dumps(config.loss_function_params)),
         }
+        if self._distributed is not None:
+            session_settings = config.to_dict()
+            for field in ("device_name", "num_epochs", "checkpoint_interval", "performance_interval"):
+                del session_settings[field]
+            settings.update(world_size=self._distributed.world_size, device=self.device.type,
+                            config=json.loads(json.dumps({"session": session_settings, "data": self.config_data,
+                                                         "network": self.config_network, "metrics": self.config_metrics})))
+        return settings
 
     def load_network_and_optimizer_states_if_relevant(self, source_run_dir_tag: None | str,
                                                       create_run_dir_afresh: bool) -> None:
+        if self._distributed is not None:
+            if not create_run_dir_afresh:
+                with self._distributed.check_ranks("checkpoint load"):
+                    self._load_distributed_checkpoint()
+            return
         if source_run_dir_tag is None:
             if not create_run_dir_afresh:
                 raise ValueError("This cannot happen anyway.")
@@ -550,6 +591,9 @@ class TrainingBaseSession(ABC):
 
         source_states_dir_path = os.path.join(os.path.dirname(self.run_dir), source_run_dir_tag, "states")
         checkpoint_path = os.path.join(source_states_dir_path, SAVED_CHECKPOINT_NAME)
+        if (not os.path.isfile(checkpoint_path)
+                and os.path.isfile(os.path.join(source_states_dir_path, DISTRIBUTED_CHECKPOINT_NAME))):
+            raise ValueError("This run has a distributed checkpoint. Use torchrun to resume it.")
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
         settings = self._checkpoint_resume_settings()
         saved_settings = validate_training_checkpoint(checkpoint, settings)
@@ -564,6 +608,30 @@ class TrainingBaseSession(ABC):
         if not create_run_dir_afresh:
             self._restore_optimizer_state(checkpoint)
             self._loaded_checkpoint = checkpoint
+
+    def _load_distributed_checkpoint(self):
+        shared = self._read_distributed_shared_state()
+        settings = self._checkpoint_resume_settings()
+        if (not isinstance(shared, dict) or type(shared.get("format_version")) is not int
+                or shared["format_version"] != TRAINING_CHECKPOINT_VERSION):
+            raise ValueError("Unsupported distributed shared checkpoint format.")
+        saved_settings = shared.get("resume_settings")
+        if not isinstance(saved_settings, dict):
+            raise ValueError("Distributed checkpoint resume settings are missing.")
+        for name, value in settings.items():
+            if name not in saved_settings or saved_settings[name] != value:
+                raise ValueError(f"Incompatible distributed checkpoint setting {name!r}.")
+        rank = self._distributed.rank
+        local = torch.load(self._checkpoint_generation / f"rank-{rank}.pth", map_location="cpu", weights_only=True)
+        if (not isinstance(local, dict) or type(local.get("rank")) is not int or local["rank"] != rank
+                or local.keys() & shared.keys()):
+            raise ValueError(f"Invalid distributed checkpoint state for rank {rank}.")
+        self.network.load_state_dict(shared["network"])
+        self._restore_optimizer_state(shared)
+        self._loaded_checkpoint = {**shared, **local}
+
+    def _read_distributed_shared_state(self):
+        return torch.load(self._checkpoint_generation / "shared.pth", map_location="cpu", weights_only=True)
 
     def _restore_training_state(self) -> None:
         """Restore one completed iteration, including the active loop and loader positions."""
@@ -584,12 +652,24 @@ class TrainingBaseSession(ABC):
                                      self.progress_valid_dict[name])
         self._phase = checkpoint["phase"]
         self._validation_index = checkpoint["validation_index"]
+        if self._distributed is not None:
+            self._validation_round = checkpoint["validation_round"]
+            self._restore_rank_buffers(checkpoint["buffers"])
         self._restore_accumulation(checkpoint)
         self._check_loop_state()
         self.best_model_epoch = checkpoint["best_model_epoch"]
-        if checkpoint["best_model"] is not None:
-            atomic_torch_save(checkpoint["best_model"], os.path.join(self.run_dir, SAVED_NETWORK_NAME))
         RandomnessGeneratorStates.from_dict(checkpoint["rng_state"]).apply()
+
+    def _restore_rank_buffers(self, saved_buffers):
+        buffers = dict(self.network.named_buffers())
+        if not isinstance(saved_buffers, dict) or buffers.keys() != saved_buffers.keys():
+            raise ValueError("Distributed checkpoint buffers do not match the model.")
+        with torch.no_grad():
+            for name, buffer in buffers.items():
+                saved = saved_buffers[name]
+                if not isinstance(saved, torch.Tensor) or saved.shape != buffer.shape or saved.dtype != buffer.dtype:
+                    raise ValueError(f"Distributed checkpoint buffer {name!r} does not match the model.")
+                buffer.copy_(saved)
 
     def _optimizer_parameters(self) -> list[torch.Tensor]:
         return list(dict.fromkeys(parameter for group in self.optimizer.param_groups for parameter in group["params"]))
@@ -634,6 +714,8 @@ class TrainingBaseSession(ABC):
                 "persistent_workers": loader.persistent_workers, "prefetch_factor": loader.prefetch_factor}
 
     def _dataloader_state(self, loader, progress) -> Dict:
+        if id(loader) in self._pending_loader_states:
+            return self._pending_loader_states[id(loader)]
         return {"settings": self._dataloader_settings(loader),
                 # Do not create iterators (or start workers) for inactive loaders.
                 "iterator": loader.state_dict() if progress.iter_current_epoch else None,
@@ -646,18 +728,18 @@ class TrainingBaseSession(ABC):
             raise ValueError("Checkpoint dataloader position is inconsistent with its progress.")
         loader.generator.set_state(state["generator"])
         if state["iterator"] is not None:
-            loader.load_state_dict(state["iterator"])
-            self._pending_loader_rng[id(loader)] = state["generator"]
+            self._pending_loader_states[id(loader)] = state
 
     def _dataloader_iterator(self, loader):
-        generator_state = self._pending_loader_rng.pop(id(loader), None)
-        if generator_state is None:
+        state = self._pending_loader_states.pop(id(loader), None)
+        if state is None:
             return iter(loader)
         # StatefulDataLoader restores lazily in iter(). Reconstructing its
         # sampler and worker seed consumes RNG; that setup is not a training step.
         rng = RandomnessGeneratorStates()
+        loader.load_state_dict(state["iterator"])
         iterator = iter(loader)
-        loader.generator.set_state(generator_state)
+        loader.generator.set_state(state["generator"])
         rng.apply()
         return iterator
 
@@ -667,6 +749,7 @@ class TrainingBaseSession(ABC):
         if (self._phase not in ("training", "validation", "selection") or type(index) is not int
                 or not 0 <= index <= count
                 or (self._phase == "training" and index != 0)
+                or (self._phase == "validation" and index == count)
                 or (self._phase == "selection" and index != count)):
             raise ValueError("Inconsistent checkpoint execution phase.")
         epoch = self.progress_train.epoch
@@ -688,15 +771,20 @@ class TrainingBaseSession(ABC):
             if progress.epoch != expected_epoch or (not active and
                     (progress.iter_current_epoch != 0 or progress.samples_current_epoch != 0)):
                 raise ValueError("Inconsistent checkpoint validation progress.")
+        if self._distributed is not None:
+            rounds = self._validation_round
+            if type(rounds) is not int or rounds < 0 or (self._phase != "validation" and rounds != 0):
+                raise ValueError("Invalid distributed checkpoint validation round.")
+            if self._phase == "validation":
+                name = self.datasets_valid_dict.names[index]
+                if (rounds > self._validation_rounds(name) or self.progress_valid_dict[name].iter_current_epoch !=
+                        min(rounds, len(self.dataloader_valid_dict[name]))):
+                    raise ValueError("Distributed checkpoint validation ranks disagree with the batch round.")
 
     def _save_checkpoint(self, *, is_best: bool = False) -> None:
         """Commit one recovery point, including the selected inference model."""
         if self._distributed is not None:
-            if is_best:
-                # A rank-zero checkpoint would omit peer state and could not be resumed.
-                path = os.path.join(self.run_dir, SAVED_NETWORK_NAME)
-                self._distributed.primary_call(lambda: atomic_torch_save(self.network.state_dict(), path))
-                self.best_model_epoch = self.progress_train.epoch - 1
+            self._save_distributed_checkpoint(is_best)
             return
         self._check_loop_state()
         best_path = os.path.join(self.run_dir, SAVED_NETWORK_NAME)
@@ -715,7 +803,15 @@ class TrainingBaseSession(ABC):
         else:
             best_model = None
             best_model_epoch = None
-        checkpoint = {
+        checkpoint = {**self._shared_training_state(network_state, best_model, best_model_epoch),
+                      **self._rank_training_state()}
+        atomic_torch_save(checkpoint, checkpoint_path)
+        self.best_model_epoch = best_model_epoch
+        if is_best:
+            atomic_torch_save(best_model, best_path)
+
+    def _shared_training_state(self, network_state, best_model, best_model_epoch):
+        return {
             "format_version": TRAINING_CHECKPOINT_VERSION,
             "resume_settings": self._checkpoint_resume_settings(),
             "phase": self._phase,
@@ -723,6 +819,13 @@ class TrainingBaseSession(ABC):
             "validation_names": list(self.datasets_valid_dict.names),
             "network": network_state,
             **self._optimizer_state(),
+            "best_validation_loss_dict": self.best_validation_loss_dict,
+            "best_model": best_model,
+            "best_model_epoch": best_model_epoch,
+        }
+
+    def _rank_training_state(self):
+        checkpoint = {
             "progress_train": self.progress_train.state_dict(),
             "values_logger_train": self.value_logger_train.state_dict(),
             "dataloader_train": self._dataloader_state(self.dataloader_train, self.progress_train),
@@ -731,9 +834,6 @@ class TrainingBaseSession(ABC):
                                   "dataloader": self._dataloader_state(self.dataloader_valid_dict[name],
                                                                         self.progress_valid_dict[name])}
                            for name in self.datasets_valid_dict.names},
-            "best_validation_loss_dict": self.best_validation_loss_dict,
-            "best_model": best_model,
-            "best_model_epoch": best_model_epoch,
             "rng_state": RandomnessGeneratorStates().to_dict(),
         }
         if self.config_session.accumulation_steps > 1:
@@ -743,10 +843,36 @@ class TrainingBaseSession(ABC):
             checkpoint["accumulation"] = {"steps": self.config_session.accumulation_steps,
                                           "batches": self._accumulated_batches, "samples": self._accumulated_samples,
                                           "gradients": gradients}
-        atomic_torch_save(checkpoint, checkpoint_path)
+        return checkpoint
+
+    def _save_distributed_checkpoint(self, is_best):
+        distributed = self._distributed
+        generation = distributed.primary_call(self._checkpoint_store.create_generation)
+        best_model_epoch = self.progress_train.epoch - 1 if is_best else self.best_model_epoch
+        best_model = None
+        with distributed.check_ranks("checkpoint write"):
+            self._check_loop_state()
+            local = {**self._rank_training_state(), "rank": distributed.rank,
+                     "buffers": dict(self.network.named_buffers())}
+            atomic_torch_save(local, generation / f"rank-{distributed.rank}.pth")
+            if distributed.primary:
+                network_state = self.network.state_dict()
+                if is_best:
+                    best_model = network_state
+                elif self._checkpoint_generation is not None:
+                    best_model = self._read_distributed_shared_state()["best_model"]
+                shared = self._shared_training_state(network_state, best_model, best_model_epoch)
+                shared["validation_round"] = self._validation_round
+                atomic_torch_save(shared, generation / "shared.pth")
+
+        def publish():
+            self._checkpoint_store.publish(generation)
+            if is_best:
+                atomic_torch_save(best_model, os.path.join(self.run_dir, SAVED_NETWORK_NAME))
+
+        distributed.primary_call(publish)
+        self._checkpoint_generation = generation
         self.best_model_epoch = best_model_epoch
-        if is_best:
-            atomic_torch_save(best_model, best_path)
 
     @abstractmethod
     def init_metrics(self) -> List[BaseMetricsClass] | None:
@@ -1167,19 +1293,50 @@ class TrainingBaseSession(ABC):
         loader = self.dataloader_valid_dict[valid_dataset_name]
         progress = self.progress_valid_dict[valid_dataset_name]
         logger = self.value_logger_valid_dict[valid_dataset_name]
-        distributed = self._distributed
-        if distributed is not None:
-            distributed.broadcast_buffers(self.network)
-        with distributed.check_ranks(f"validation {valid_dataset_name!r}") if distributed is not None else nullcontext():
+        if self._distributed is None:
             for mini_batch in self._limit_debug_batches(self._dataloader_iterator(loader)):
                 self.do_one_validation_iteration(mini_batch, valid_dataset_name)
                 if not self._bounded_debug and progress.iter_current_epoch % self.config_session.checkpoint_interval == 0:
                     self._save_checkpoint()
                 self._report_batch_progress(f"validation-{valid_dataset_name}", progress, logger, len(loader))
+        else:
+            self._run_distributed_validation(valid_dataset_name, loader, progress, logger)
 
         self._reduce_epoch_metrics(logger)
         self._write_epoch_metrics(logger, f"validation-{valid_dataset_name}", progress.epoch + 1)
         progress.increment_epoch()
+
+    def _validation_rounds(self, name):
+        dataset = self.datasets_valid_dict.datasets[self.datasets_valid_dict.names.index(name)]
+        world_size = self._distributed.world_size
+        longest_shard = (len(dataset) + world_size - 1) // world_size
+        batch_size = self.config_session.mini_batch_size
+        return (longest_shard + batch_size - 1) // batch_size
+
+    def _run_distributed_validation(self, name, loader, progress, logger):
+        distributed = self._distributed
+        if self._validation_round == 0:
+            distributed.broadcast_buffers(self.network)
+        local_batches = len(loader)
+        location = f"validation {name!r}"
+        with distributed.check_ranks(location):
+            batches = self._dataloader_iterator(loader) if self._validation_round < local_batches else None
+        rounds = self._validation_rounds(name)
+        interval = self.config_session.checkpoint_interval
+        while self._validation_round < rounds:
+            next_checkpoint = (self._validation_round // interval + 1) * interval
+            end = min(next_checkpoint, rounds)
+            with distributed.check_ranks(location):
+                for index in range(self._validation_round, min(end, local_batches)):
+                    self.do_one_validation_iteration(next(batches), name)
+                    self._report_batch_progress(f"validation-{name}", progress, logger, local_batches)
+                    if index + 1 == local_batches and next(batches, None) is not None:
+                        raise ValueError("Validation loader produced more batches than expected.")
+            self._validation_round = end
+            if end == next_checkpoint:
+                self._save_checkpoint()
+        self._pending_loader_states.pop(id(loader), None)
+        self._validation_round = 0
 
     def _run_bounded_debug(self):
         self.value_logger_train.reset_epoch()
@@ -1228,7 +1385,11 @@ class TrainingBaseSession(ABC):
 
     def _run_checkpointed_training(self):
         # Preserve the initialized state too, so an interrupted first epoch can restart.
-        if self._distributed is None and not os.path.exists(os.path.join(self.run_dir, "states", SAVED_CHECKPOINT_NAME)):
+        if self._distributed is None:
+            has_checkpoint = os.path.exists(os.path.join(self.run_dir, "states", SAVED_CHECKPOINT_NAME))
+        else:
+            has_checkpoint = self._checkpoint_generation is not None
+        if not has_checkpoint:
             self._save_checkpoint()
 
         while self.progress_train.epoch < self.config_session.num_epochs or self._phase != "training":
