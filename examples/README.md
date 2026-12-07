@@ -2,6 +2,8 @@
 
 [image_reconstruction.py](image_reconstruction.py) trains a small convolutional network to
 reconstruct synthetic binary images. It uses torchvision for rotation and needs no downloaded data.
+The experiment is small enough that you can follow what happens to a mini-batch from the
+dataset through the loss and metrics, then use the same session structure for your own data.
 Run the example from the repository root.
 
 ## Run on CPU
@@ -55,12 +57,38 @@ Single-process runs commit to `states/checkpoint.pth`; distributed runs publish
 `states/distributed-checkpoint.pth`. Keep the entire run directory to resume. Work after the last
 committed checkpoint is repeated. [Distributed recovery details](../docs/distributed-training.md#resume-a-run)
 
+## How the example is put together
+
+If you want to adapt the example to your own experiment, start with `MyTrainingSession`.
+Its `init_datasets` method generates binary images and splits them before applying rotation.
+The rotation is applied once during dataset setup. This lets you evaluate the model on both
+ordinary and rotated versions of the held-out images and see how it behaves under the same
+kind of augmentation used for training.
+
+`init_network` builds a series of convolutions that preserve the image shape. In `forward_pass`,
+the same image serves as input and reconstruction target. The method returns logits for
+`loss_function`, which uses binary cross-entropy with logits, and sigmoid probabilities
+for the metrics registered by `init_metrics`. If you add a metric that needs another value
+from the network, you can return it from that same forward pass and map its name to the
+metric's argument.
+
+Once these methods describe your experiment, you can change settings such as the rotation
+angle, the number of convolutional layers, or the metrics to log in `get_config()`. The same
+session methods run on CPU and GPU. When you resume, Torchbase uses the saved initial random state
+to rebuild the original split and rotations before restoring the training state.
+[How Torchbase separates setup from a run](../README.md#ii-separation-of-the-experimental-setup-from-the-experiment)
+
 ## Read the results
 
-The example evaluates the training images for monitoring, plus ordinary and rotated validation images
-for model selection. Both validation losses must improve in the same epoch for a new best model
-to be saved. Whole-epoch binary F1 and precision use combined confusion counts; the PSNR curve is
-the sample-weighted mean of batch scores.
+`validation-train` shows how the model at the end of the epoch reconstructs the training images.
+This can give a different picture from the training curve, which includes predictions from a model
+that changes with each update. The training images are logged for monitoring. Model selection uses
+`valid` and `valid-aug`, and both validation losses must improve in the same epoch for a new best
+model to be saved.
+
+Whole-epoch binary F1 and precision are computed from confusion counts over all pixels. In this
+example the micro scores both equal pixel accuracy. The PSNR curve reports a sample-weighted mean
+of the mini-batch scores.
 
 Load the selected model from `network.pth`:
 
@@ -82,8 +110,10 @@ with torch.no_grad():
 
 ## Tests
 
-The focused tests check the dataset, forward pass, loss, metrics, and one optimizer update.
-The end-to-end tests check the CLI and checkpoint recovery, including the two-worker CPU path.
+When you change the experimental setup, small tests can tell you whether a new dataset returns
+the expected shapes, whether the loss still backpropagates, or whether a metric gives the right
+answer on a handcrafted prediction. The focused tests exercise these pieces on CPU. The
+end-to-end tests cover the CLI and checkpoint recovery, including the two-worker CPU path.
 
 ```sh
 uv run --locked python -m unittest examples.tests.test_image_reconstruction
