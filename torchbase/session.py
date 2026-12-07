@@ -4,6 +4,7 @@ from torchbase.utils.session import RandomnessGeneratorStates
 from torchbase.utils.data import ValidationDatasetsDict
 from torchbase.utils.metrics import BaseMetricsClass, _keyword_arguments
 from torchbase.utils.logger import ProgressManager, ValuesLogger, LoggableParams
+from torchbase.utils.performance import TrainingPerformance
 from torchbase.utils.checkpoint import TRAINING_CHECKPOINT_VERSION, atomic_torch_save, validate_training_checkpoint
 from torchbase.utils.debug import check_finite
 from torchbase.utils.failure import capture_training_failure, replay_training_failure
@@ -21,6 +22,7 @@ from abc import ABC, abstractmethod
 from contextlib import nullcontext
 from copy import deepcopy
 from itertools import islice
+from time import perf_counter
 from typing import Dict, List, Tuple, Any, Callable
 from uuid import uuid4
 import os
@@ -123,6 +125,7 @@ class TrainingBaseSession(ABC):
         self._phase = "training"
         self._validation_index = 0
         self._pending_loader_rng = {}
+        self._training_performance = None
         self.load_network_and_optimizer_states_if_relevant(source_run_dir_tag, create_run_dir_afresh)
 
         self.writer = SummaryWriter(log_dir=self.run_dir)
@@ -884,6 +887,8 @@ class TrainingBaseSession(ABC):
         replay_training_failure(cls, artifact, runs_parent_dir, prepare)
 
     def _run_training_iteration(self, mini_batch: Dict[str, Any | torch.Tensor]) -> None:
+        performance = self._training_performance
+        record_cuda_batch = performance is not None and performance.record_cuda_batch_start()
         self.network.train()
         location = self._batch_location()
         debug = self.config_session.debug
@@ -911,15 +916,23 @@ class TrainingBaseSession(ABC):
                 self._accumulated_samples += mini_batch_size
                 if self._accumulated_batches == self.config_session.accumulation_steps:
                     self._finish_accumulation(location)
+        if record_cuda_batch:
+            performance.record_cuda_batch_end()
+        metrics_started = perf_counter() if performance is not None else None
         self.progress_train.increment_iter(mini_batch_size)
         # `outs_dict` is supposed to have all key-value pairs required by functionals in metrics.
         self.value_logger_train.update(self.loggable_train(**{"loss_tensor": loss}, **outs_dict),
                                        metric_inputs=outs_dict)
+        if performance is not None:
+            logging_started = perf_counter()
+            performance.metrics_seconds += logging_started - metrics_started
 
         for param in self.value_logger_train.names:
             self.writer.add_scalar("training/{}/iterations".format(param),
                                    self.value_logger_train.current_values[param],
                                    self.progress_train.iter_total)
+        if performance is not None:
+            performance.logging_seconds += perf_counter() - logging_started
 
     def do_one_validation_iteration(self, mini_batch: Dict[str, Any | torch.Tensor], valid_dataset_name: str) -> None:
         self.network.eval()
@@ -977,14 +990,32 @@ class TrainingBaseSession(ABC):
                    f"loss = {logger.current_values['loss']:.5f}")
 
     def do_one_training_epoch(self) -> None:
+        interval = self.config_session.performance_interval
+        if interval is not None:
+            self._training_performance = TrainingPerformance(interval, self._execution_device, self.writer)
+        try:
+            self._run_training_epoch()
+        finally:
+            self._training_performance = None
+
+    def _run_training_epoch(self) -> None:
+        performance = self._training_performance
+        batches = (self._training_batches() if performance is None else
+                   performance.measure_batches(self._training_batches, self.progress_train))
         # TODO (#13): Progress bar à la tqdm?
-        for mini_batch in self._training_batches():
+        for mini_batch in batches:
             self.do_one_training_iteration(mini_batch)
             if (not self._bounded_debug
                     and self.progress_train.iter_current_epoch % self.config_session.checkpoint_interval == 0):
+                checkpoint_started = perf_counter() if performance is not None else None
                 self._save_checkpoint()
+                if performance is not None:
+                    performance.checkpoint_seconds += perf_counter() - checkpoint_started
+            logging_started = perf_counter() if performance is not None else None
             self._report_batch_progress("training", self.progress_train, self.value_logger_train,
                                         len(self.dataloader_train))
+            if performance is not None:
+                performance.logging_seconds += perf_counter() - logging_started
 
         # The last mini-batch checkpoint can still contain a partial window. On
         # recovery the exhausted loader leads back here to apply that update once.
