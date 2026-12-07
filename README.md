@@ -334,6 +334,43 @@ BF16 uses autocast without a gradient scaler. Exact resume uses the original pre
 the FP16 scaler together with any pending scaled gradients. To switch precision when reusing saved weights, start
 a fresh run.
 
+### Training performance
+
+Set `config["session"]["performance_interval"] = 40` to report performance every 40 training mini-batches.
+Reporting is disabled by default. The TensorBoard tags share the prefix `training/performance/` and use the
+total training mini-batch count as their step. A short window is reported at the end of an epoch. Resuming a
+run starts a new measurement window at the recovered position, and you can change the interval when resuming.
+
+| Tag | What it measures |
+| --- | --- |
+| `samples_per_second` | Samples processed in the window divided by its wall time, including any wait for queued CUDA work at the boundary |
+| `batches`, `wall_seconds` | Number of mini-batches and total elapsed time for the window |
+| `data_wait_seconds` | Wall time waiting for training batches, including iterator startup in the first window |
+| `metrics_seconds` | Wall time spent updating progress and training metrics, including waits for metric values copied to the host |
+| `logging_seconds` | Wall time spent writing batch metrics to TensorBoard and reporting batch progress to the console |
+| `checkpoint_seconds` | Wall time spent writing the checkpoints triggered inside the window, including serialization and synchronous file I/O |
+| `cuda/first_batch_stream_ms` | CUDA event time on the current stream for the first batch's forward, backward, and any optimizer update. It can include idle gaps between operations. |
+| `cuda/allocated_bytes`, `cuda/reserved_bytes` | Bytes held by tensors and total bytes managed by PyTorch's allocator on the configured device at the end of the window |
+| `cuda/peak_allocated_bytes`, `cuda/peak_reserved_bytes` | Allocator peaks on the configured device since process start or the last external reset |
+
+Windows cover the training mini-batch loop. Validation, epoch-end work, phase-boundary checkpoints, and publishing
+the performance report itself are outside the window. CUDA statistics are available on CUDA sessions. Timing
+synchronizes CUDA at the start of the epoch and at report boundaries, so shorter intervals can affect throughput.
+Use the CUDA memory counters to track allocation and cache pressure. The amount of memory occupied does not tell
+you how busy the GPU is. [PyTorch CUDA timing and memory](https://docs.pytorch.org/docs/stable/notes/cuda.html)
+
+To estimate the cost of reporting on a small run, use the benchmark from the repo checkout. It alternates runs
+with reporting off and on, uses identical seeded data, and measures the whole training call, including the reports.
+
+```sh
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 uv run --locked python scripts/benchmark_performance.py
+```
+
+On an Intel Core Ultra 7 265 with PyTorch 2.14.0+cpu, five measured pairs of 400 batches (one report per 40 batches)
+took median times of 0.384 s with reporting off and 0.377 s with it on. The observed ranges overlapped. The reported
+checkpoint and metric costs were 0.099 ms and 0.022 ms per batch, respectively, for this model.
+Pass `--device cuda:0` with a CUDA-enabled PyTorch environment to measure the effect of reporting on a GPU run.
+
 ### Numerical debugging
 
 In a typical deep learning experiment, the loss can suddenly become `NaN` or infinite. To track down the cause, you
