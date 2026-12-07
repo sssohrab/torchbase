@@ -15,6 +15,8 @@ import numpy as np
 import torch
 
 from examples.image_reconstruction import MyTrainingSession, get_config, main
+from tests import test_ddp_session
+from torchbase.utils.checkpoint import DistributedCheckpointStore
 from torchbase.utils.session import RandomnessGeneratorStates
 
 
@@ -107,7 +109,8 @@ class ImageReconstructionExampleUnitTest(unittest.TestCase):
     def test_cli_start_extend_and_inference_snippet(self):
         root = Path(__file__).resolve().parents[1]
         result = subprocess.run(
-            [sys.executable, "-m", "examples.image_reconstruction", "--runs-dir", self.storage.name, "--epochs", "1"],
+            [sys.executable, "-m", "examples.image_reconstruction", "--runs-dir", self.storage.name,
+             "--epochs", "1", "--device", "cpu", "--precision", "full"],
             cwd=root, env={**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
             capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -137,6 +140,7 @@ class ImageReconstructionExampleUnitTest(unittest.TestCase):
     def test_cli_rejects_invalid_requests_without_creating_a_run(self):
         for arguments in (["--epochs", "0", "--runs-dir", self.storage.name],
                           ["--resume", self.storage.name],
+                          ["--resume", self.storage.name, "--precision", "fp16"],
                           ["--resume", self.storage.name, "--runs-dir", self.storage.name]):
             with self.subTest(arguments=arguments), self.assertRaises(SystemExit) as error:
                 main(arguments)
@@ -150,3 +154,61 @@ class ImageReconstructionExampleUnitTest(unittest.TestCase):
         fresh = get_config()
         self.assertEqual(fresh["data"]["num_images"], 20)
         self.assertEqual(fresh["metrics"]["ImageReconstructionMetrics"], ["psnr"])
+
+
+def distributed_example_worker(folder, mode, device):
+    torch.set_num_threads(1)
+    torch.manual_seed(17)
+    random.seed(17)
+    if mode == "example-start":
+        precision = "fp16" if device == "cuda" else "full"
+        main(["--distributed", "--device", device, "--precision", precision, "--epochs", "1", "--runs-dir", folder])
+    elif mode == "example-resume":
+        run_dir, = Path(folder).iterdir()
+        main(["--resume", str(run_dir), "--epochs", "2"])
+    else:
+        raise ValueError(f"Unknown distributed example test mode {mode!r}.")
+
+
+class DistributedImageExampleTest(unittest.TestCase):
+    def check_start_and_resume(self, device):
+        with tempfile.TemporaryDirectory() as folder:
+            result = test_ddp_session.DistributedSessionTests.launch(folder, "example-start", device)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            run_dir, = Path(folder).iterdir()
+            original_config = (run_dir / "config.json").read_bytes()
+            config = json.loads(original_config)["session"]
+            self.assertTrue(config["distributed"])
+            self.assertEqual(config["device_name"], device)
+            self.assertEqual(config["precision"], "fp16" if device == "cuda" else "full")
+            self.assertEqual(result.stdout.count("Run directory:"), 1)
+
+            store = DistributedCheckpointStore(run_dir / "states", world_size=2)
+            first = store.read_generation()
+            result = test_ddp_session.DistributedSessionTests.launch(folder, "example-resume", device)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.count("Run directory:"), 1)
+            self.assertEqual(list(Path(folder).iterdir()), [run_dir])
+            self.assertEqual((run_dir / "config.json").read_bytes(), original_config)
+            resumed = store.read_generation()
+            self.assertNotEqual(resumed, first)
+
+            shared = torch.load(resumed / "shared.pth", map_location="cpu", weights_only=True)
+            self.assertEqual(shared["optimizer_updates"], 6)
+            self.assertEqual(shared["scheduler"]["state"]["last_epoch"], 6)
+            self.assertEqual(shared["validation_names"], ["train", "valid", "valid-aug"])
+            self.assertEqual(set(shared["best_validation_loss_dict"]), {"valid", "valid-aug"})
+            self.assertTrue((run_dir / "network.pth").is_file())
+            for rank, validation_batches in ((0, 4), (1, 2)):
+                local = torch.load(resumed / f"rank-{rank}.pth", map_location="cpu", weights_only=True)
+                self.assertEqual(local["progress_train"]["epoch"], 2)
+                self.assertEqual(local["progress_train"]["iter_total"], 10)
+                self.assertEqual(local["validation"]["valid"]["progress"]["iter_total"], validation_batches)
+
+    @unittest.skipUnless(test_ddp_session.GLOO_AVAILABLE, "requires Gloo")
+    def test_cpu_example_starts_and_resumes_with_two_workers(self):
+        self.check_start_and_resume("cpu")
+
+    @unittest.skipUnless(test_ddp_session.NCCL_TEST, "requires two CUDA GPUs, NCCL and TORCHBASE_TEST_NCCL=1")
+    def test_cuda_example_starts_and_resumes_with_two_workers(self):
+        self.check_start_and_resume("cuda")

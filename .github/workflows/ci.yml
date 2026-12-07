@@ -90,6 +90,9 @@ jobs:
         run: uv pip install --no-deps wheelhouse/*.whl
       - name: Test the installed wheel outside the checkout
         shell: bash
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
         run: |
           test_dir="$(mktemp -d)"
           cp -R tests "$test_dir/tests"
@@ -97,7 +100,7 @@ jobs:
           cp README.md "$test_dir/README.md"
           cd "$test_dir"
           "$GITHUB_WORKSPACE/.venv/bin/python" -m coverage run --parallel-mode \
-            --rcfile="$GITHUB_WORKSPACE/pyproject.toml" -m unittest discover -s tests -b
+            --rcfile="$GITHUB_WORKSPACE/pyproject.toml" -m unittest discover -s tests -bv
       - name: Enforce coverage and generate report
         run: |
           uv run --no-sync coverage combine
