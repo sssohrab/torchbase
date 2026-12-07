@@ -430,7 +430,12 @@ improve their records in the same epoch; `only_for_demo` datasets do not vote. T
 recorded separately as `best_model_epoch` (zero-based, like the loss records). The checkpoint may therefore contain
 two sets of weights when the latest and best models differ.
 
-Recovery requires all states expected by the current code; missing or inconsistent states raise an error.
+Training checkpoints now record a format version and the settings that affect continuation. Use the original device,
+precision, process count, optimizer setup, learning rate, weight decay, loss settings, clipping limit, and accumulation
+size when resuming. Keep the same scheduler and data setup as well. You can still extend `num_epochs` or change
+`checkpoint_interval`. Torchbase reads older unversioned single-process checkpoints, including those from `v0.3.0`,
+using the information they recorded. It reports unsupported formats, incomplete checkpoints, and incompatible settings
+separately. Failure-replay artifacts have their own format.
 
 Alternatively, passing the flag `create_run_dir_afresh=True`, but still specifying a `source_run_dir_tag` will create a
 new experiment starting from scratch but only initializing the weights of the network with the previously-trained ones

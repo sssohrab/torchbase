@@ -4,7 +4,7 @@ from torchbase.utils.session import RandomnessGeneratorStates
 from torchbase.utils.data import ValidationDatasetsDict
 from torchbase.utils.metrics import BaseMetricsClass, _keyword_arguments
 from torchbase.utils.logger import ProgressManager, ValuesLogger, LoggableParams
-from torchbase.utils.checkpoint import atomic_torch_save
+from torchbase.utils.checkpoint import TRAINING_CHECKPOINT_VERSION, atomic_torch_save, validate_training_checkpoint
 from torchbase.utils.debug import check_finite
 from torchbase.utils.failure import capture_training_failure, replay_training_failure
 
@@ -78,7 +78,8 @@ class TrainingBaseSession(ABC):
         self.configure_states_dir_and_randomness_sources(self.run_dir, create_run_dir_afresh)
         if self.config_session.debug is not None and self.config_session.debug.capture_failure:
             self._failure_setup_rng = RandomnessGeneratorStates().to_dict()
-        self.save_config_to_run_dir(create_run_dir_afresh)
+        if create_run_dir_afresh:
+            self.save_config_to_run_dir(True)
 
         self.device = torch.device(self.config_session.device_name)  # TODO
 
@@ -146,6 +147,7 @@ class TrainingBaseSession(ABC):
                 # Initialization consumes randomness while rebuilding data and
                 # the network. Restore continuation randomness only afterwards.
                 self._restore_training_state()
+                self.save_config_to_run_dir(False)
         except Exception:
             self.writer.close()
             raise
@@ -398,6 +400,22 @@ class TrainingBaseSession(ABC):
             raise ValueError("Invalid checkpoint optimizer update count.")
         self.optimizer_updates = updates
 
+    def _checkpoint_resume_settings(self) -> dict:
+        config = self.config_session
+        optimizer = type(self.optimizer)
+        return {
+            "world_size": 1,
+            "precision": "full",
+            "device": str(self.device),
+            "optimizer_type": f"{optimizer.__module__}.{optimizer.__qualname__}",
+            "learning_rate": config.learning_rate,
+            "weight_decay": config.weight_decay,
+            "max_grad_norm": config.max_grad_norm,
+            "accumulation_steps": config.accumulation_steps,
+            # Normalize tuples the same way as the saved JSON configuration.
+            "loss_function_params": json.loads(json.dumps(config.loss_function_params)),
+        }
+
     def load_network_and_optimizer_states_if_relevant(self, source_run_dir_tag: None | str,
                                                       create_run_dir_afresh: bool) -> None:
         if source_run_dir_tag is None:
@@ -408,11 +426,13 @@ class TrainingBaseSession(ABC):
         source_states_dir_path = os.path.join(os.path.dirname(self.run_dir), source_run_dir_tag, "states")
         checkpoint_path = os.path.join(source_states_dir_path, SAVED_CHECKPOINT_NAME)
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-        required = {"network", "optimizer", "progress_train", "values_logger_train",
-                    "validation", "best_validation_loss_dict", "best_model", "best_model_epoch", "rng_state",
-                    "phase", "validation_index", "dataloader_train", "validation_names"}
-        if not isinstance(checkpoint, dict) or not required.issubset(checkpoint):
-            raise ValueError("Invalid checkpoint: required training state is missing.")
+        settings = self._checkpoint_resume_settings()
+        saved_settings = validate_training_checkpoint(checkpoint, settings)
+        if not create_run_dir_afresh and saved_settings is not None:
+            for name, value in settings.items():
+                if saved_settings[name] != value:
+                    raise ValueError(f"Incompatible checkpoint setting {name!r}. "
+                                     "Use the original setting or start a fresh run from the saved weights.")
         self.network.load_state_dict(checkpoint["network"])
         if not create_run_dir_afresh:
             # The scheduler is constructed and restored before loading the optimizer's saved learning rates.
@@ -564,6 +584,8 @@ class TrainingBaseSession(ABC):
             best_model = None
             best_model_epoch = None
         checkpoint = {
+            "format_version": TRAINING_CHECKPOINT_VERSION,
+            "resume_settings": self._checkpoint_resume_settings(),
             "phase": self._phase,
             "validation_index": self._validation_index,
             "validation_names": list(self.datasets_valid_dict.names),
