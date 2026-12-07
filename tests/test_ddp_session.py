@@ -217,6 +217,8 @@ class DistributedSessionTests(unittest.TestCase):
                 DistributedRun.from_environment(True, torch.device("mps"))
             with self.assertRaisesRegex(ValueError, "requires source_run_dir_tag"):
                 ParallelSession(config(), create_run_dir_afresh=False)
+            with self.assertRaisesRegex(ValueError, "do not support warm starts"):
+                ParallelSession(config(), source_run_dir_tag="source")
             debug_config = config()
             debug_config["session"]["debug"] = {"max_batches": 1}
             with self.assertRaisesRegex(ValueError, "bounded debug"):
@@ -373,9 +375,11 @@ def run_worker(folder, mode, device):
         from coverage import Coverage
 
         collector = Coverage(config_file=coverage_config if coverage_config != "-" else True, data_suffix=True)
-        with collector.collect():
-            run(folder, mode, device)
-        collector.save()
+        try:
+            with collector.collect():
+                run(folder, mode, device)
+        finally:
+            collector.save()
 
 
 def _local_gloo_worker(rank, folder, mode, rendezvous):

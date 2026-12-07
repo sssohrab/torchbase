@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import random
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -89,6 +90,8 @@ def recovery_worker(folder, mode, device):
     mode = mode.removeprefix("recovery-")
     config = test_ddp_session.config(device, cpu_scaler=device == "cpu")
     config["session"]["scheduler_interval"] = "epoch"
+    if mode == "exhausted":
+        config["session"]["checkpoint_interval"] = 2
     if mode == "incompatible":
         config["session"]["max_grad_norm"] *= 2
     session = RecoverySession(config, str(runs), create_run_dir_afresh=previous is None,
@@ -232,3 +235,42 @@ class DistributedRecoveryTests(unittest.TestCase):
             store.publish(second)
             self.assertEqual(store.read_generation(), second)
             self.assertFalse(first.exists())
+
+    def test_invalid_manifest_and_single_process_resume_are_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = DistributedCheckpointStore(folder, 2)
+            (Path(folder) / "rng_states.json").touch()
+            atomic_torch_save({"format_version": True}, store.manifest)
+            with self.assertRaisesRegex(ValueError, "manifest format"):
+                store.read_generation()
+            atomic_torch_save({"format_version": 1, "world_size": 2, "generation": "../outside"}, store.manifest)
+            with self.assertRaisesRegex(ValueError, "generation name"):
+                store.read_generation()
+            with self.assertRaisesRegex(ValueError, "original torchrun world size"):
+                TrainingBaseSession.check_source_states_dir_is_valid(folder)
+
+    def test_invalid_rank_state_is_rejected_before_loading_weights(self):
+        session = RecoverySession.__new__(RecoverySession)
+        session._distributed = SimpleNamespace(rank=1)
+        settings = {"world_size": 2}
+        with tempfile.TemporaryDirectory() as folder, patch.object(session, "_checkpoint_resume_settings",
+                                                                    return_value=settings):
+            session._checkpoint_generation = Path(folder)
+            atomic_torch_save({"rank": 0}, Path(folder, "rank-1.pth"))
+            for shared, message in (
+                ({"format_version": 0}, "Unsupported distributed shared checkpoint format"),
+                ({"format_version": 1}, "resume settings are missing"),
+                ({"format_version": 1, "resume_settings": settings}, "state for rank 1"),
+            ):
+                with self.subTest(shared=shared), patch.object(session, "_read_distributed_shared_state",
+                                                               return_value=shared):
+                    with self.assertRaisesRegex(ValueError, message):
+                        session._load_distributed_checkpoint()
+
+    def test_invalid_rank_buffers_are_rejected(self):
+        session = RecoverySession.__new__(RecoverySession)
+        session.network = torch.nn.Module()
+        session.network.register_buffer("scratch", torch.zeros(1))
+        for state, message in (({}, "buffers do not match"), ({"scratch": torch.zeros(2)}, "buffer 'scratch'")):
+            with self.subTest(state=state), self.assertRaisesRegex(ValueError, message):
+                session._restore_rank_buffers(state)
