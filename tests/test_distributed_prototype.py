@@ -3,8 +3,10 @@
 from copy import deepcopy
 from datetime import timedelta
 import os
+from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import torch
@@ -102,17 +104,24 @@ class DistributedPrototypeTest(unittest.TestCase):
     @unittest.skipUnless(dist.is_available() and dist.is_gloo_available(), "PyTorch Gloo unavailable")
     def test_two_process_loader_recovery_and_validation(self):
         result = subprocess.run(
-            [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
-             "--module", "tests.test_distributed_prototype"],
-            env={**os.environ, "OMP_NUM_THREADS": "1"}, capture_output=True, text=True, timeout=90,
+            [sys.executable, "-c", "from tests.test_distributed_prototype import run_workers; run_workers()"],
+            env={**os.environ, "OMP_NUM_THREADS": "1", "GLOO_SOCKET_IFNAME": "lo0" if sys.platform == "darwin" else "lo"},
+            capture_output=True, text=True, timeout=90,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
-if __name__ == "__main__":
-    dist.init_process_group("gloo", timeout=timedelta(seconds=30))
+def worker(rank, rendezvous):
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
         check_training_restart(dist.get_rank(), dist.get_world_size())
         check_uneven_validation(dist.get_rank(), dist.get_world_size())
     finally:
         dist.destroy_process_group()
+
+
+def run_workers():
+    # A temporary file and loopback avoid runner-specific hostname resolution.
+    with tempfile.TemporaryDirectory() as directory:
+        rendezvous = (Path(directory) / "gloo-store").as_uri()
+        torch.multiprocessing.spawn(worker, args=(rendezvous,), nprocs=2)
