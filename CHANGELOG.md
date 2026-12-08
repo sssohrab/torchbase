@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-08
 
+- Require Python 3.11 or newer. Python 3.10 has reached end of life. Refresh the locked dependencies,
+  including Pillow, aiohttp, filelock, and urllib3, to pick up security fixes.
 - Add opt-in NVIDIA GPU utilization samples and short PyTorch training traces.
 - Extend the image reconstruction example to demonstrate starting and resuming a distributed run.
 - Add opt-in single-node DDP training, global validation, and rank-zero model export.

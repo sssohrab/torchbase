@@ -8,7 +8,7 @@ A minimalist base for ML projects in PyTorch
 
 ## Installation
 
-Simply pip-install in the environment where your ML projects lies, paying attention to the requirements:
+Torchbase requires Python 3.11 or newer. Install it in the environment you use for your ML project.
 
 ```shell
 pip install torchbase
@@ -357,7 +357,7 @@ through DDP. Set `device_name="cpu"` to develop with Gloo on one machine. To res
 number of workers and construct the session with `create_run_dir_afresh=False` and the original `source_run_dir_tag`.
 Torchbase recovers the last checkpoint completed by all workers and exports the selected model as `network.pth`.
 Distributed warm starts, bounded debug runs, and individual-batch failure capture are unavailable.
-[Distributed setup and recovery](docs/distributed-training.md)
+[Distributed setup and recovery](https://github.com/sssohrab/torchbase/blob/main/docs/distributed-training.md)
 
 ### Training performance
 
