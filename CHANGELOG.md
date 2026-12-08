@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 - 2026-12-08
+
+- Require Python 3.11 or newer. Python 3.10 has reached end of life. Refresh the locked dependencies,
+  including Pillow, aiohttp, filelock, and urllib3, to pick up security fixes.
+- Add opt-in NVIDIA GPU utilization samples and short PyTorch training traces.
+- Extend the image reconstruction example to demonstrate starting and resuming a distributed run.
+- Add opt-in single-node DDP training, global validation, and rank-zero model export.
+- Resume a distributed run from a committed checkpoint with all ranks' loader, RNG, and accumulation state.
+- Add opt-in TensorBoard reporting for training throughput, timing breakdowns, and CUDA memory.
+- Add opt-in CUDA FP16 and BF16 autocast, with checkpointed FP16 scaling and overflow-aware optimizer updates.
+- Version training checkpoints, validate resume settings, and preserve recovery from unversioned `v0.3.0` checkpoints.
+
 ## 0.3.0 - 2026-12-03
 
 - Add optional global L2 gradient-norm clipping before optimizer updates and log the pre-clipping norm to TensorBoard.

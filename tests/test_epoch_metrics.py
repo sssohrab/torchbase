@@ -430,7 +430,8 @@ class EpochMetricSessionUnitTest(unittest.TestCase):
         session.train()
         path = Path(session.run_dir, "states/checkpoint.pth")
         checkpoint = torch.load(path, weights_only=True)
-        self.assertNotIn("format_version", checkpoint)
+        del checkpoint["format_version"], checkpoint["resume_settings"]
+        torch.save(checkpoint, path)
         recovered = self.make_session("recover-unversioned", source=Path(session.run_dir).name, epochs=1)
         self.assert_reference(recovered)
         self.assertEqual(recovered.value_logger_train.state_dict(), session.value_logger_train.state_dict())

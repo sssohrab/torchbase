@@ -1,11 +1,11 @@
 [project]
 name = "torchbase"
-version = "0.3.0"
+version = "0.4.0"
 description = "A minimalist base for ML projects in PyTorch"
 authors = [{ name = "Sohrab Ferdowsi", email = "sohrab.ferdowsi@gmail.com" }]
 license = "Apache-2.0"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = ["torch>=2.6", "torchdata>=0.11", "datasets", "tensorboard", "numpy", "scikit-learn"]
 
 [project.urls]
@@ -14,7 +14,7 @@ Issues = "https://github.com/sssohrab/torchbase/issues"
 
 [dependency-groups]
 dev = ["torchvision", "coverage[toml]>=7.6.10,<8"]
-tooling = ["ruff>=0.11,<1", "twine>=6,<7", "packaging>=24"]
+tooling = ["ruff>=0.11,<1", "twine>=6,<7", "packaging>=24", "readme-renderer[md]>=35"]
 
 # Keep the existing package layout and backend during the tooling migration.
 [tool.poetry]
@@ -39,7 +39,7 @@ torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 # Catch syntax/undefined-name errors without imposing a formatting rewrite.

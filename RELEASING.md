@@ -49,7 +49,7 @@ their chosen version and maintain their own dependency locks.
    version above, install dependencies from PyPI, then only torchbase from TestPyPI:
 
    ```sh
-   python -m pip install torch datasets tensorboard numpy scikit-learn
+   python -m pip install 'torch>=2.6' 'torchdata>=0.11' datasets tensorboard numpy scikit-learn
    python -m pip install --no-deps --index-url https://test.pypi.org/simple/ torchbase==0.1.4
    python -c "from torchbase import TrainingBaseSession; print(TrainingBaseSession)"
    ```

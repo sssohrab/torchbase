@@ -435,7 +435,7 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
 
     def exercise_mid_epoch_recovery(self, *, phase="training", workers=0, epoch=0,
                                     fail_at=5, interval=2, after_save=False, session_class=ResumeSession,
-                                    interrupt_again=False, data=None, **session_settings):
+                                    interrupt_again=False, data=None, unversioned=False, **session_settings):
         data = {"size": 17, "valid_size": 17, "demo_size": 17, **(data or {})}
         if workers:
             data["worker_phase"] = phase
@@ -467,7 +467,11 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 original()
         self.close_loaders(original)
-        checkpoint = torch.load(Path(original.run_dir, "states", SAVED_CHECKPOINT_NAME), weights_only=True)
+        checkpoint_path = Path(original.run_dir, "states", SAVED_CHECKPOINT_NAME)
+        checkpoint = torch.load(checkpoint_path, weights_only=True)
+        if unversioned:
+            del checkpoint["format_version"], checkpoint["resume_settings"]
+            torch.save(checkpoint, checkpoint_path)
         saved_progress = (checkpoint["progress_train"] if phase == "training"
                           else checkpoint["validation"][phase]["progress"])
         saved_iteration = fail_at if after_save else ((fail_at - 1) // interval) * interval
@@ -497,6 +501,8 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
                 state["progress"]["iter_total"] for state in checkpoint["validation"].values())
             recovered = self.resume(original, epochs=epochs)
         recovered.train()
+        if unversioned:
+            self.assertEqual(torch.load(checkpoint_path, weights_only=True)["format_version"], 1)
         self.assertEqual(recovered.seen_batches, expected.seen_batches[saved_batches:])
         self.assert_states_equal(recovered, expected)
         self.assertEqual(RandomnessGeneratorStates().to_dict(), expected_rng)
@@ -700,7 +706,7 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
         source = Path(original.run_dir).name
         with self.assertRaisesRegex(ValueError, "scheduler type, settings or state"):
             self.make_session(source=source, fresh=False, session_class=ScheduledSession,
-                              data=original.config_data, scheduler_interval="update")
+                              data=original.config_data, scheduler_interval="update", max_grad_norm=0.25)
         checkpoint = Path(original.run_dir, "states", SAVED_CHECKPOINT_NAME)
         state = torch.load(checkpoint, weights_only=True)
         torch.save({**state, "scheduler": {**state["scheduler"], "state": {}}}, checkpoint)
@@ -718,11 +724,16 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
         self.assertEqual(self.learning_rate_events(write), [])
         checkpoint = Path(original.run_dir, "states", SAVED_CHECKPOINT_NAME)
         state = torch.load(checkpoint, weights_only=True)
-        del state["scheduler"], state["optimizer_updates"]
+        del state["scheduler"], state["optimizer_updates"], state["format_version"], state["resume_settings"]
         torch.save(state, checkpoint)
         resumed = self.resume(original)
         self.assertIsNone(resumed.scheduler)
         self.assert_states_equal(resumed, original)
+
+    def test_unversioned_checkpoint_resumes_inside_an_accumulation_window(self):
+        self.exercise_mid_epoch_recovery(unversioned=True, fail_at=5, session_class=ScheduledSession,
+                                         data={"scheduler": "update"}, scheduler_interval="update",
+                                         accumulation_steps=3, max_grad_norm=0.25)
 
     def test_gradient_clipping_controls_the_parameter_update_and_logs_the_raw_norm(self):
         # The weight and bias gradients are 3 and 4, so the global norm is 5 across both groups.
@@ -953,6 +964,37 @@ class TrainingBaseSessionResumeUnitTest(unittest.TestCase):
                 torch.save(corrupt, checkpoint_path)
                 with self.assertRaisesRegex(ValueError, "checkpoint"):
                     self.resume(original)
+
+    def test_checkpoint_version_and_resume_compatibility(self):
+        original = self.make_session(epochs=1, max_grad_norm=0.25)
+        original.train()
+        source = Path(original.run_dir).name
+        path = Path(original.run_dir, "states", SAVED_CHECKPOINT_NAME)
+        checkpoint = torch.load(path, weights_only=True)
+        self.assertEqual(checkpoint["format_version"], 1)
+        self.assertEqual(checkpoint["resume_settings"]["precision"], "full")
+        self.assertEqual(checkpoint["resume_settings"]["world_size"], 1)
+
+        torch.save({**checkpoint, "format_version": 2}, path)
+        with self.assertRaisesRegex(ValueError, "Unsupported training checkpoint format version 2"):
+            self.resume(original)
+        for field, value in (("precision", "fp16"), ("world_size", 2)):
+            with self.subTest(field=field):
+                torch.save({**checkpoint, "resume_settings": {**checkpoint["resume_settings"], field: value}}, path)
+                with self.assertRaisesRegex(ValueError, f"Incompatible checkpoint setting '{field}'"):
+                    self.resume(original)
+
+        torch.save({**checkpoint, "resume_settings": {**checkpoint["resume_settings"], "accumulation_steps": None}}, path)
+        with self.assertRaisesRegex(ValueError, "Invalid checkpoint: invalid saved accumulation_steps"):
+            self.resume(original)
+
+        torch.save(checkpoint, path)
+        with self.assertRaisesRegex(ValueError, "Incompatible checkpoint setting 'max_grad_norm'"):
+            self.make_session(source=source, fresh=False, max_grad_norm=1.0)
+        self.assertEqual(list(path.parent.parent.glob("config*.json")), [path.parent.parent / "config.json"])
+        fresh = self.make_session(source=source, tag="warm-compatible", max_grad_norm=1.0, accumulation_steps=2)
+        self.assert_nested_equal(fresh.network.state_dict(), original.network.state_dict())
+        self.assertEqual(fresh.optimizer_updates, 0)
 
     def test_inconsistent_loop_state_cannot_replace_checkpoint(self):
         original = self.make_session(epochs=1)

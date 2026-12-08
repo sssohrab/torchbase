@@ -1,131 +1,96 @@
 # Image reconstruction
 
-[image_reconstruction.py](image_reconstruction.py) provides a runnable version of the
-example in the main README with more details. The idea is to show you how `torchbase` could help you in shaping your
-experiments. So it's still a toy example with minimal dependency, rather than a working image recon app.
+[image_reconstruction.py](image_reconstruction.py) trains a small convolutional network to
+reconstruct synthetic binary images. It uses torchvision for rotation and needs no downloaded data.
+The experiment is small enough that you can follow what happens to a mini-batch from the
+dataset through the loss and metrics, then use the same session structure for your own data.
+Run the example from the repository root.
 
-## Run it
+## Run on CPU
 
 ```sh
 uv sync --locked
-uv run --locked python -m examples.image_reconstruction
-```
-
-The development dependencies include `torchvision`, which this example uses for
-rotation. It is not a runtime dependency of `torchbase`. The example stays outside
-the library package; it is available in the repository, not as an installed CLI.
-
-The default experiment runs ten epochs on CPU, with zero dataloader workers. To
-run fewer epochs or choose where to keep the experiment:
-
-```sh
-uv run --locked python -m examples.image_reconstruction --epochs 2 --runs-dir runs
+uv run --locked python -m examples.image_reconstruction --epochs 2
 uv run --locked tensorboard --logdir=runs
 ```
 
-The program prints the run directory before training begins. Each new invocation
-without `--resume` creates a new time-tagged run. Run directories contain experiment
-data and should not be committed; the default `runs/` directory is git-ignored.
+The example prints its run directory at startup. Use `--runs-dir` to choose a different parent directory.
 
-## The experimental setup
+## Run on two GPUs
 
-The five session methods have the same responsibilities as in the README:
-
-- `init_datasets` generates 20 binary images with shape `(2, 32, 32)`, splits them
-  into 16 training and 4 validation images, and formats the datasets as tensors.
-- `init_network` creates three shape-preserving convolutional layers. The final
-  layer has no activation, so the network returns unrestricted logits.
-- `forward_pass` uses the image as both input and target. It returns logits for
-  the loss and sigmoid probabilities for the metrics.
-- `loss_function` applies mean-reduced binary cross-entropy to each pixel.
-- `init_metrics` registers binary classification and reconstruction metrics.
-  Configuration selects precision, F1 and PSNR from these groups.
-
-`get_config()` keeps the experimental settings separate from this setup. It adds
-the image count and rotation angle as configurable values, and sets
-`checkpoint_interval=2` so even this short experiment saves inside an epoch.
-The library default is 100. Edit these settings for a **new** experiment; recovery
-loads saved settings instead of using the current contents of `get_config()`.
-
-### Augmentation and validation
-
-Rotation is applied once when building the datasets with `Dataset.map`. Nearest-
-neighbor rotation preserves the binary labels. The resulting datasets do not
-change at each iteration; this example does not demonstrate random worker-time
-augmentation or denoising with different input and target images.
-
-There are three evaluation datasets:
-
-| Name        | Data                                                               | Participates in model selection? |
-|-------------|--------------------------------------------------------------------|----------------------------------|
-| `train`     | The augmented training images, evaluated after training each epoch | No (`only_for_demo=True`)        |
-| `valid`     | Unaugmented validation images                                      | Yes                              |
-| `valid-aug` | A rotated version of those same validation images                  | Yes                              |
-
-Each participating validation dataset tracks its own lowest loss. A model is
-selected only when **both** validation losses improve their respective records
-in the same epoch. They are not combined into one average loss. The demo dataset
-is logged but does not vote, and neither validation variant is a held-out test set.
-
-### Reading the metrics
-
-TensorBoard separates mini-batch values (`iterations`), sample-weighted means of
-batch scores (`batch_means`), and supported whole-epoch scores (`epochs`).
-
-Binary precision and F1 have whole-epoch scores computed from confusion counts
-over all pixels. Here the micro scores both equal pixel accuracy; these are not
-positive-class-only precision and F1. PSNR remains a batch statistic, so its
-`batch_means` curve is not a PSNR recomputed over the whole dataset.
-`loss/epochs` is the sample-weighted mean of the mean-reduced batch losses.
-
-Training metrics include predictions from successive updates of the network.
-The `validation-train` curves instead evaluate the training images using the
-fixed network at the end of the epoch. These are different measurements.
-
-## Recover an experiment
-
-Use the **run directory** printed by the program, not `states/checkpoint.pth`:
+Use a CUDA-enabled PyTorch environment with matching torchvision and install Torchbase from this checkout.
+The locked Linux environment above uses CPU wheels. To run on one GPU instead, use
+`python -m examples.image_reconstruction --device cuda --epochs 2`.
 
 ```sh
-uv run --locked python -m examples.image_reconstruction --resume runs/YOUR_RUN_TAG
+torchrun --standalone --nnodes=1 --nproc-per-node=2 -m examples.image_reconstruction \
+  --distributed --device cuda --precision fp16 --epochs 2 --runs-dir runs/ddp
 ```
 
-Once the initial checkpoint exists, you can interrupt with Ctrl+C and run this
-command afterwards. The experiment may finish before you interrupt it; resuming a completed run performs
-no more iterations. To extend it, specify a larger total number of epochs:
+Distributed mode trains on two images per mini-batch per worker and accumulates up to two mini-batches.
+It demonstrates an incomplete accumulation window, uneven validation shards, gradient clipping,
+and update-based scheduling. Rank zero prints the run directory and writes the model and logs.
+
+To try the distributed path with two CPU workers, use the locked environment:
 
 ```sh
-uv run --locked python -m examples.image_reconstruction --resume runs/YOUR_RUN_TAG --epochs 15
+OMP_NUM_THREADS=1 uv run --locked torchrun --standalone --nnodes=1 --nproc-per-node=2 \
+  -m examples.image_reconstruction --distributed --device cpu --epochs 1
 ```
 
-This means 15 epochs in total, not 15 more. The command reads the latest saved
-`config*.json` snapshot, including an epoch limit supplied during a previous
-recovery. Do not edit the saved configuration files or change the code, dataset
-contents, batch size, validation setup or dependencies while recovering a run.
+## Resume
 
-With the example's interval of two, a successful checkpoint after training batch
-2 lets recovery continue at batch 3. If batch 3 finished but its following save
-did not, that batch is repeated. Checkpoints are also written before the first
-epoch and at phase boundaries. Progress is saved separately for training and
-each validation dataset, including the demo dataset.
+Wait for the first checkpoint before stopping training. Use the original run directory and
+launch with the same worker count. The CLI reads the saved device, precision, and distributed
+settings. `--epochs` specifies the total number of epochs.
 
-Recovery restores the optimizer, latest network, dataloader positions, random
-states, progress, accumulated metrics and model-selection records. The initial
-random state first reconstructs the same generated images, split and rotations;
-the continuation state then restores training randomness. This is tested on CPU
-with unchanged code and dependencies, not a guarantee across platforms or
-arbitrary custom augmentation pipelines. 
+```sh
+# Single process
+uv run --locked python -m examples.image_reconstruction --resume runs/YOUR_RUN_TAG --epochs 3
 
-The latest recovery state is in `states/checkpoint.pth`. The separate `network.pth`
-contains the **selected best model**, which may differ from the latest network.
-Temporary checkpoint writes are atomically replaced, assuming one writer and a
-filesystem supporting atomic replacement. TensorBoard may retain events from
-iterations repeated after recovery.
+# Two GPUs
+torchrun --standalone --nnodes=1 --nproc-per-node=2 -m examples.image_reconstruction \
+  --resume runs/ddp/YOUR_RUN_TAG --epochs 3
+```
 
-## Load the selected model
+Single-process runs commit to `states/checkpoint.pth`; distributed runs publish
+`states/distributed-checkpoint.pth`. Keep the entire run directory to resume. Work after the last
+committed checkpoint is repeated. [Distributed recovery details](../docs/distributed-training.md#resume-a-run)
 
-From the repository root, use the configuration from the run to reconstruct the
-network before loading its weights:
+## How the example is put together
+
+If you want to adapt the example to your own experiment, start with `MyTrainingSession`.
+Its `init_datasets` method generates binary images and splits them before applying rotation.
+The rotation is applied once during dataset setup. This lets you evaluate the model on both
+ordinary and rotated versions of the held-out images and see how it behaves under the same
+kind of augmentation used for training.
+
+`init_network` builds a series of convolutions that preserve the image shape. In `forward_pass`,
+the same image serves as input and reconstruction target. The method returns logits for
+`loss_function`, which uses binary cross-entropy with logits, and sigmoid probabilities
+for the metrics registered by `init_metrics`. If you add a metric that needs another value
+from the network, you can return it from that same forward pass and map its name to the
+metric's argument.
+
+Once these methods describe your experiment, you can change settings such as the rotation
+angle, the number of convolutional layers, or the metrics to log in `get_config()`. The same
+session methods run on CPU and GPU. When you resume, Torchbase uses the saved initial random state
+to rebuild the original split and rotations before restoring the training state.
+[How Torchbase separates setup from a run](../README.md#ii-separation-of-the-experimental-setup-from-the-experiment)
+
+## Read the results
+
+`validation-train` shows how the model at the end of the epoch reconstructs the training images.
+This can give a different picture from the training curve, which includes predictions from a model
+that changes with each update. The training images are logged for monitoring. Model selection uses
+`valid` and `valid-aug`, and both validation losses must improve in the same epoch for a new best
+model to be saved.
+
+Whole-epoch binary F1 and precision are computed from confusion counts over all pixels. In this
+example the micro scores both equal pixel accuracy. The PSNR curve reports a sample-weighted mean
+of the mini-batch scores.
+
+Load the selected model from `network.pth`:
 
 ```python
 import json
@@ -143,53 +108,16 @@ with torch.no_grad():
     probabilities = network(image).sigmoid()
 ```
 
-## Testing your experimental setup
+## Tests
 
-It is a good idea to write unit tests for your ML experiments, particularly for
-the experimental setup that you intend to reuse. `torchbase` helps with this by
-separating the datasets, network, forward pass, loss and metrics into methods
-that you can exercise independently. You do not need to run a whole training
-experiment to find a wrong tensor shape or a detached loss.
-
-[tests/test_image_reconstruction.py](tests/test_image_reconstruction.py) shows
-how to do this with Python's standard `unittest`. Each test creates a small CPU
-session with controlled randomness and a temporary run directory. It closes the
-writer and restores random states afterwards. No new testing library is needed.
-
-Run it from the repository root:
+When you change the experimental setup, small tests can tell you whether a new dataset returns
+the expected shapes, whether the loss still backpropagates, or whether a metric gives the right
+answer on a handcrafted prediction. The focused tests exercise these pieces on CPU. The
+end-to-end tests cover the CLI and checkpoint recovery, including the two-worker CPU path.
 
 ```sh
-uv run --locked python -m unittest examples.tests.test_image_reconstruction -v
+uv run --locked python -m unittest examples.tests.test_image_reconstruction
+uv run --locked python -m unittest tests.test_readme tests.test_examples
 ```
 
-The tests check dataset shapes, types and binary targets; which validation sets
-participate in model selection; the forward-pass outputs; loss values and gradient
-flow; metrics on handcrafted predictions; and one optimizer step with its progress
-and logging updates. These are tests of the setup's expected behavior, not a
-requirement to achieve a certain accuracy after training.
-
-When adapting the example, adapt these expectations too. A new dataset may need
-checks for label ranges and train/validation leakage. A different network may
-need checks on output dimensions, and a custom loss or metric should have a small
-case with a known answer. The binary-label and shape assertions here are specific
-to this example, not rules imposed by `torchbase` on every experiment.
-
-This is the same separation discussed in the main README: version-control and
-test the reusable experimental setup, while saving each run's configuration and
-results separately. Tests help establish that the implementation behaves as
-intended; they do not establish scientific validity or how well it generalizes.
-
-### End-to-end checks
-
-The focused suite above includes one single-iteration integration check. The
-repository also has longer tests for the complete run and checkpoint recovery:
-
-```sh
-uv run --locked python -m unittest tests.test_readme tests.test_examples -b
-```
-
-This command includes the focused suite above and runs the README snippets and
-the runnable example. The recovery tests interrupt training and evaluation between
-checkpoint saves, then compare the recovered state with an uninterrupted run. The interruption is injected by
-the tests; it is not a special mode in the example. CI runs these tests against
-the built wheel, keeping the examples outside the library package.
+[Two-GPU verification](../docs/distributed-training.md#verification)

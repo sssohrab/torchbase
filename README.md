@@ -8,7 +8,7 @@ A minimalist base for ML projects in PyTorch
 
 ## Installation
 
-Simply pip-install in the environment where your ML projects lies, paying attention to the requirements:
+Torchbase requires Python 3.11 or newer. Install it in the environment you use for your ML project.
 
 ```shell
 pip install torchbase
@@ -313,6 +313,116 @@ operations can produce different results from a single forward pass over the com
 window's mini-batch and sample counts. With dense gradients this can add roughly the size of one gradient tensor per
 optimizer parameter. Resume with the same `accumulation_steps` and optimizer parameter groups.
 
+### Automatic mixed precision
+
+Use mixed precision on a CUDA GPU to reduce activation memory and let eligible operations use FP16 or BF16.
+The performance benefit depends on the hardware, model, and batch size.
+
+```python
+config["session"]["device_name"] = "cuda:0"
+config["session"]["precision"] = "fp16"  # Or "bf16" on GPUs with native bfloat16 support.
+```
+
+`"full"` is the default. Both mixed-precision modes use PyTorch autocast for the model forward pass and loss in
+training and validation. Keep model parameters in their usual precision and let autocast choose operation dtypes.
+Set up custom loss functions to support autocast.
+
+FP16 dynamically scales gradients, keeping the scale fixed within each accumulation window and unscaling before
+clipping. A gradient overflow discards that update without advancing the update-based learning-rate scheduler.
+Numerical debug mode instead raises when it detects a non-finite gradient, including overflow in scaled gradients.
+BF16 uses autocast without a gradient scaler. Exact resume uses the original precision and CUDA device, restoring
+the FP16 scaler together with any pending scaled gradients. To switch precision when reusing saved weights, start
+a fresh run.
+
+### Single-node distributed training
+
+Use one `torchrun` worker per GPU. In the script that constructs and runs your session, enable DDP and let each
+worker select its CUDA device.
+
+```python
+config["session"].update(distributed=True, device_name="cuda")
+```
+
+```sh
+torchrun --standalone --nnodes=1 --nproc-per-node=2 train.py
+```
+
+Each worker uses the configured mini-batch size. Torchbase shuffles and partitions training data, trimming at most
+one fewer sample than the number of workers per epoch to give every rank the same number of batches. Validation
+uses every sample once and combines results across ranks. Rank zero owns progress output, TensorBoard, and the
+best-model weights export.
+
+Use the default dataloaders and call `self.network(...)` once in `forward_pass` so Torchbase can route training
+through DDP. Set `device_name="cpu"` to develop with Gloo on one machine. To resume, launch with the original
+number of workers and construct the session with `create_run_dir_afresh=False` and the original `source_run_dir_tag`.
+Torchbase recovers the last checkpoint completed by all workers and exports the selected model as `network.pth`.
+Distributed warm starts, bounded debug runs, and individual-batch failure capture are unavailable.
+[Distributed setup and recovery](https://github.com/sssohrab/torchbase/blob/main/docs/distributed-training.md)
+
+### Training performance
+
+Set `config["session"]["performance_interval"] = 40` to report performance every 40 training mini-batches.
+Reporting is disabled by default. The TensorBoard tags share the prefix `training/performance/` and use the
+total training mini-batch count as their step. A short window is reported at the end of an epoch. Resuming a
+run starts a new measurement window at the recovered position, and you can change the interval when resuming.
+
+| Tag | What it measures |
+| --- | --- |
+| `samples_per_second` | Samples processed in the window divided by its wall time, including any wait for queued CUDA work at the boundary |
+| `batches`, `wall_seconds` | Number of mini-batches and total elapsed time for the window |
+| `data_wait_seconds` | Wall time waiting for training batches, including iterator startup in the first window |
+| `metrics_seconds` | Wall time spent updating progress and training metrics, including waits for metric values copied to the host |
+| `logging_seconds` | Wall time spent writing batch metrics to TensorBoard and reporting batch progress to the console |
+| `checkpoint_seconds` | Wall time spent writing the checkpoints triggered inside the window, including serialization and synchronous file I/O |
+| `cuda/first_batch_stream_ms` | CUDA event time on the current stream for the first batch's forward, backward, and any optimizer update. It can include idle gaps between operations. |
+| `cuda/allocated_bytes`, `cuda/reserved_bytes` | Bytes held by tensors and total bytes managed by PyTorch's allocator on the configured device at the end of the window |
+| `cuda/peak_allocated_bytes`, `cuda/peak_reserved_bytes` | Allocator peaks on the configured device since process start or the last external reset |
+
+Windows cover the training mini-batch loop. Validation, epoch-end work, phase-boundary checkpoints, and publishing
+the performance report itself are outside the window. CUDA statistics are available on CUDA sessions. Timing
+synchronizes CUDA at the start of the epoch and at report boundaries, so shorter intervals can affect throughput.
+Use the CUDA memory counters to track allocation and cache pressure. The amount of memory occupied does not tell
+you how busy the GPU is. [PyTorch CUDA timing and memory](https://docs.pytorch.org/docs/stable/notes/cuda.html)
+
+To estimate the cost of reporting on a small run, use the benchmark from the repo checkout. It alternates runs
+with reporting off and on, uses identical seeded data, and measures the whole training call, including the reports.
+
+```sh
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 uv run --locked python scripts/benchmark_performance.py
+```
+
+On an Intel Core Ultra 7 265 with PyTorch 2.14.0+cpu, five measured pairs of 400 batches (one report per 40 batches)
+took median times of 0.384 s with reporting off and 0.377 s with it on. The observed ranges overlapped. The reported
+checkpoint and metric costs were 0.099 ms and 0.022 ms per batch, respectively, for this model.
+Pass `--device cuda:0` with a CUDA-enabled PyTorch environment to measure the effect of reporting on a GPU run.
+
+#### GPU activity and short traces
+
+Set `config["session"]["gpu_utilization_interval"] = 40` to sample NVIDIA GPU activity every 40 training
+mini-batches. Install the optional `nvidia-ml-py` package in the training environment. Torchbase matches the CUDA
+device by UUID so remapping devices with `CUDA_VISIBLE_DEVICES` preserves the match. The TensorBoard tags
+`training/performance/cuda/utilization_percent` and `training/performance/cuda/utilization_available` report the
+reading and its availability. When a reading is unavailable, the availability tag is 0 and the percent tag is
+omitted. MIG and non-NVIDIA devices are unsupported. [NVIDIA NVML device queries](https://docs.nvidia.com/deploy/nvml-api/group__nvmlDeviceQueries.html)
+
+Utilization measures how often kernels are active over the driver's sampling period. It can include other processes
+on the same device and does not measure how much of the GPU's peak compute capacity the run uses. In DDP, the
+metrics and trace describe rank zero.
+
+For a closer look, set `config["session"]["training_profile"] = {"start_batch": 10, "num_batches": 4}`.
+The start is one-based across training epochs. Torchbase captures up to 20 requested batches in one epoch,
+including CPU activity and CUDA activity where supported. A trace labels data waits, the training iteration,
+and checkpoint writes. The first data fetch of an epoch happens before profiling so dataloader workers start
+outside the trace.
+
+Open `profiles/training.json` in a Chrome trace viewer such as Perfetto to inspect the events. The trace lives
+in the run directory and a new capture replaces the previous file. On resume, the requested window uses the
+restored batch count. Both options default to `None` and can be changed when resuming. [PyTorch profiler](https://docs.pytorch.org/docs/stable/profiler.html)
+
+Use the benchmark above with `--instrumentation profile` to measure a short trace, or with
+`--device cuda --instrumentation utilization` in a CUDA-enabled environment with NVML available. Trace overhead
+depends on the operations recorded and the length of the window.
+
 ### Numerical debugging
 
 In a typical deep learning experiment, the loss can suddenly become `NaN` or infinite. To track down the cause, you
@@ -430,7 +540,12 @@ improve their records in the same epoch; `only_for_demo` datasets do not vote. T
 recorded separately as `best_model_epoch` (zero-based, like the loss records). The checkpoint may therefore contain
 two sets of weights when the latest and best models differ.
 
-Recovery requires all states expected by the current code; missing or inconsistent states raise an error.
+Training checkpoints now record a format version and the settings that affect continuation. Use the original device,
+precision, process count, optimizer setup, learning rate, weight decay, loss settings, clipping limit, and accumulation
+size when resuming. Keep the same scheduler and data setup as well. You can still extend `num_epochs` or change
+`checkpoint_interval`. Torchbase reads older unversioned single-process checkpoints, including those from `v0.3.0`,
+using the information they recorded. It reports unsupported formats, incomplete checkpoints, and incompatible settings
+separately. Failure-replay artifacts have their own format.
 
 Alternatively, passing the flag `create_run_dir_afresh=True`, but still specifying a `source_run_dir_tag` will create a
 new experiment starting from scratch but only initializing the weights of the network with the previously-trained ones

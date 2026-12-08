@@ -74,6 +74,10 @@ class EpochMetric(ABC):
     def load_state_dict(self, state: Dict) -> None:
         pass
 
+    def merge_state(self, state: Dict) -> None:
+        """Combine another rank's compact CPU state with this accumulator."""
+        raise NotImplementedError("This epoch metric does not support distributed reduction.")
+
 
 class BaseMetricsClass:
     def __init__(self, keyword_maps: Dict[str, str] | None = None):
